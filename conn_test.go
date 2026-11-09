@@ -3232,3 +3232,137 @@ func TestReadAfterCloseNotifyWithNothingQueued(t *testing.T) {
 	_, err = server.readAfterClose(make([]byte, 16))
 	assert.ErrorIs(t, err, io.EOF)
 }
+
+type nonBlockTestTransport struct {
+	netctx.PacketConn
+	mode       atomic.Int32
+	nonBlock   atomic.Int32
+	contextual atomic.Int32
+	blocked    chan struct{}
+}
+
+var errNonBlockTest = errors.New("non-block write failed")
+
+func (p *nonBlockTestTransport) WriteToNonBlock(b []byte, addr net.Addr) (int, bool, error) {
+	p.nonBlock.Add(1)
+	switch p.mode.Load() {
+	case 1:
+		n, err := p.PacketConn.WriteToContext(context.Background(), b, addr)
+
+		return n, true, err
+	case 2:
+		return 0, true, errNonBlockTest
+	default:
+		return 0, false, nil
+	}
+}
+
+func (p *nonBlockTestTransport) WriteToContext(ctx context.Context, b []byte, addr net.Addr) (int, error) {
+	p.contextual.Add(1)
+	if p.mode.Load() == 3 {
+		p.blocked <- struct{}{}
+		<-ctx.Done()
+
+		return 0, ctx.Err()
+	}
+
+	return p.PacketConn.WriteToContext(ctx, b, addr)
+}
+
+func TestWriteNonBlockFastPath(t *testing.T) {
+	cert, err := selfsign.GenerateSelfSigned()
+	require.NoError(t, err)
+	a, b := packetPipe()
+	client, err := Client(a, a.RemoteAddr(), WithInsecureSkipVerify(true))
+	require.NoError(t, err)
+	transport := &nonBlockTestTransport{PacketConn: client.nextConn, blocked: make(chan struct{}, 1)}
+	client.nextConn = transport
+	client.nonBlock = transport
+	server, err := Server(b, b.RemoteAddr(), WithCertificates(cert))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close(); _ = server.Close(); _ = a.Close(); _ = b.Close() })
+
+	done := make(chan error, 1)
+	go func() { done <- client.Handshake() }()
+	require.NoError(t, server.Handshake())
+	require.NoError(t, <-done)
+
+	write := func(mode int32) (nonBlock, contextual int32, err error) {
+		transport.mode.Store(mode)
+		nb, ctxCalls := transport.nonBlock.Load(), transport.contextual.Load()
+		_, err = client.Write([]byte("hello"))
+
+		return transport.nonBlock.Load() - nb, transport.contextual.Load() - ctxCalls, err
+	}
+
+	t.Run("handled", func(t *testing.T) {
+		nonBlock, contextual, err := write(1)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), nonBlock)
+		require.Zero(t, contextual)
+		buf := make([]byte, 16)
+		require.NoError(t, server.SetReadDeadline(time.Now().Add(5*time.Second)))
+		n, err := server.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, "hello", string(buf[:n]))
+	})
+
+	t.Run("fallback", func(t *testing.T) {
+		nonBlock, contextual, err := write(0)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), nonBlock)
+		require.Equal(t, int32(1), contextual)
+	})
+
+	t.Run("error", func(t *testing.T) {
+		nonBlock, contextual, err := write(2)
+		require.ErrorIs(t, err, errNonBlockTest)
+		require.Equal(t, int32(1), nonBlock)
+		require.Zero(t, contextual)
+	})
+
+	t.Run("deadline while blocked", func(t *testing.T) {
+		result := make(chan error, 1)
+		go func() {
+			_, _, err := write(3)
+			result <- err
+		}()
+		select {
+		case <-transport.blocked:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "write did not reach the transport")
+		}
+		require.NoError(t, client.SetWriteDeadline(time.Now().Add(-time.Second)))
+		transport.mode.Store(0)
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, dtlserrors.ErrDeadlineExceeded)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "write did not return after deadline")
+		}
+	})
+}
+
+type nonBlockPacketConn struct {
+	net.PacketConn
+}
+
+func (c *nonBlockPacketConn) WriteToNonBlock(b []byte, addr net.Addr) (int, bool, error) {
+	return 0, false, nil
+}
+
+func TestNonBlockWriterDetected(t *testing.T) {
+	a, b := packetPipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+
+	raw := &nonBlockPacketConn{PacketConn: a}
+	client, err := Client(raw, a.RemoteAddr(), WithInsecureSkipVerify(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.Same(t, raw, client.nonBlock)
+
+	plain, err := Client(b, b.RemoteAddr(), WithInsecureSkipVerify(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = plain.Close() })
+	require.Nil(t, plain.nonBlock)
+}
