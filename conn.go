@@ -213,6 +213,7 @@ func srvCliStr(isClient bool) string {
 type Conn struct {
 	lock           sync.RWMutex                       // Internal lock (must not be public)
 	nextConn       netctx.PacketConn                  // Embedded Conn, typically a udpconn we read/write from
+	nonBlock       netctx.NonBlockWritePacketConn     // Non-blocking writer of the raw conn (if any)
 	packetConn     *udp.PacketConn                    // Listener CID and address routing.
 	fragmentBuffer *dtlsfragmentbuffer.FragmentBuffer // out-of-order and missing fragment handling
 	handshakeCache *dtlsflight.Cache                  // caching of handshake messages for verifyData generation
@@ -338,6 +339,8 @@ func newConn(nextConn net.PacketConn, rAddr net.Addr, configValues connConfigVal
 		conn.packetConn, _ = nextConn.(*udp.PacketConn)
 		if conn.cidPathMigrationPolicy == CIDPathMigrationRRC || conn.cidPathMigrationPolicy == CIDPathMigrationUnsafe {
 			conn.nextConn = newPathTransport(conn, conn.nextConn)
+		} else if nb, ok := nextConn.(netctx.NonBlockWritePacketConn); ok {
+			conn.nonBlock = nb
 		}
 	}
 
@@ -749,12 +752,12 @@ func (c *Conn) Write(payload []byte) (int, error) {
 		return 0, err
 	}
 
-	ctx, cancel := c.contextWithClose(c.writeDeadline.Context())
-	defer cancel()
+	ctx := c.writeDeadline.Context()
 
 	err := c.writeApplicationData(ctx, []*dtlsflight.Outbound{
 		c.newApplicationDataPacket(payload),
 	})
+
 	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 		return 0, dtlserrors.ErrDeadlineExceeded
 	}
@@ -990,14 +993,33 @@ func (c *Conn) writePacketsWithResultLocked(ctx context.Context, pkts []*dtlsfli
 }
 
 func (c *Conn) writeDatagram(ctx context.Context, b []byte, addr net.Addr) error {
-	writeCtx, cancel := c.contextWithHandshakeDeadline(ctx, c.writeDeadline)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if c.isHandshakeCompletedSuccessfully() {
+		if c.nonBlock != nil {
+			if _, done, err := c.nonBlock.WriteToNonBlock(b, addr); done {
+				return err
+			}
+		}
+	}
+
+	parentCtx := ctx
+	if !c.isConnectionClosed() {
+		closeCtx, cancelClose := c.contextWithClose(ctx)
+		defer cancelClose()
+		parentCtx = closeCtx
+	}
+
+	writeCtx, cancel := c.contextWithHandshakeDeadline(parentCtx, c.writeDeadline)
 	defer cancel()
 
 	err := writeCtx.Err()
 	if err == nil {
 		_, err = c.nextConn.WriteToContext(writeCtx, b, addr)
 	}
-	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+	if errors.Is(err, context.Canceled) {
 		return context.Cause(writeCtx)
 	}
 
