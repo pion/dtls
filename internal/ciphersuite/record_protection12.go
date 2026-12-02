@@ -25,6 +25,7 @@ const (
 	ccmTagLength8             = 8
 	ccmTagLength              = 16
 	ccmNonceLength            = 12
+	aeadNonceLength           = 12
 	chachaTagLength           = 16
 	chachaNonceLength         = 12
 )
@@ -33,7 +34,18 @@ type aeadProtection struct {
 	local, remote     cipher.AEAD
 	localIV, remoteIV []byte
 	tagLength         int
-	nonceBufferPool   sync.Pool
+}
+
+// nonceBufferPool is shared by all connections. A sync.Pool is emptied on
+// every GC, and the first Get on an empty pool goes through a process-wide
+// lock, so one pool per connection makes every connection contend on that
+// lock after each GC.
+var nonceBufferPool = sync.Pool{ //nolint:gochecknoglobals
+	New: func() any {
+		nonce := make([]byte, aeadNonceLength)
+
+		return &nonce
+	},
 }
 
 func newAEADProtection(local cipher.AEAD, localIV []byte, remote cipher.AEAD, remoteIV []byte) (*aeadProtection, error) {
@@ -42,7 +54,7 @@ func newAEADProtection(local cipher.AEAD, localIV []byte, remote cipher.AEAD, re
 	}
 	nonceLength := local.NonceSize()
 	implicitIVLength := nonceLength - dtls12ExplicitNonceLength
-	if implicitIVLength <= 0 || remote.NonceSize() != nonceLength || local.Overhead() != remote.Overhead() || len(localIV) != implicitIVLength || len(remoteIV) != implicitIVLength {
+	if nonceLength != aeadNonceLength || remote.NonceSize() != nonceLength || local.Overhead() != remote.Overhead() || len(localIV) != implicitIVLength || len(remoteIV) != implicitIVLength {
 		return nil, dtlserrors.ErrLengthMismatch
 	}
 
@@ -52,11 +64,6 @@ func newAEADProtection(local cipher.AEAD, localIV []byte, remote cipher.AEAD, re
 		localIV:   bytes.Clone(localIV),
 		remoteIV:  bytes.Clone(remoteIV),
 		tagLength: local.Overhead(),
-		nonceBufferPool: sync.Pool{New: func() any {
-			nonce := make([]byte, nonceLength)
-
-			return &nonce
-		}},
 	}, nil
 }
 
@@ -66,9 +73,9 @@ func (a *aeadProtection) Seal(record cryptosuite.Record, plaintext []byte) ([]by
 		return nil, err
 	}
 
-	noncePtr := a.nonceBufferPool.Get().(*[]byte) //nolint:forcetypeassert
+	noncePtr := nonceBufferPool.Get().(*[]byte) //nolint:forcetypeassert
 	nonce := *noncePtr
-	defer a.nonceBufferPool.Put(noncePtr)
+	defer nonceBufferPool.Put(noncePtr)
 
 	copy(nonce, a.localIV)
 	binary.BigEndian.PutUint64(nonce[len(a.localIV):], record.RecordNumber())
@@ -89,9 +96,9 @@ func (a *aeadProtection) Open(record cryptosuite.Record, protected []byte) ([]by
 		return nil, cryptosuite.ErrAuthenticationFailed
 	}
 
-	noncePtr := a.nonceBufferPool.Get().(*[]byte) //nolint:forcetypeassert
+	noncePtr := nonceBufferPool.Get().(*[]byte) //nolint:forcetypeassert
 	nonce := *noncePtr
-	defer a.nonceBufferPool.Put(noncePtr)
+	defer nonceBufferPool.Put(noncePtr)
 
 	copy(nonce, a.remoteIV)
 	copy(nonce[len(a.remoteIV):], protected[:dtls12ExplicitNonceLength])

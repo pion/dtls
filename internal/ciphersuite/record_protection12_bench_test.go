@@ -8,6 +8,8 @@ package ciphersuite
 import (
 	"crypto/sha256"
 	"fmt"
+	"runtime"
+	"sync"
 	"testing"
 
 	cryptosuite "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
@@ -86,6 +88,61 @@ func benchmarkOpen(b *testing.B, protection cryptosuite.Protection) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkGCMOpenAfterGC models a server with many connections: after a GC,
+// every connection opens one record, from GOMAXPROCS goroutines in parallel.
+// One op is one such round over all connections; the GC is not timed.
+func BenchmarkGCMOpenAfterGC(b *testing.B) {
+	for _, conns := range []int{1000, 10000} {
+		b.Run(fmt.Sprintf("conns=%d", conns), func(b *testing.B) {
+			benchmarkOpenAfterGC(b, conns)
+		})
+	}
+}
+
+func benchmarkOpenAfterGC(b *testing.B, conns int) {
+	b.Helper()
+
+	key := sha256.Sum256([]byte("benchmark-key"))
+	record := newTestRecord(1, 12345)
+	protections := make([]cryptosuite.Protection, conns)
+	protected := make([][]byte, conns)
+	for i := range protections {
+		protection, err := newTestGCM(&key, &key)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if protected[i], err = protection.Seal(record, make([]byte, 100)); err != nil {
+			b.Fatal(err)
+		}
+		protections[i] = protection
+	}
+	workers := runtime.GOMAXPROCS(0)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		runtime.GC()
+		b.StartTimer()
+
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := w; i < conns; i += workers {
+					if _, err := protections[i].Open(record, protected[i]); err != nil {
+						b.Error(err)
+
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
 	}
 }
 
