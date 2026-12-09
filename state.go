@@ -180,7 +180,10 @@ func generateState(active dtlsstate.Active) (*State, error) {
 		state.version = protocol.Version1_3
 		state.KeyUsage = keyUsageStats(internalState)
 		state.exporterMasterSecret = bytes.Clone(internalState.KeySchedule.ExporterMasterSecret)
-		state.negotiatedGroup = internalState.SelectedGroup
+		// Before ServerHello, SelectedGroup may only be the group requested in a retry.
+		if state.remoteEpoch >= dtlsflight13.EpochHandshake {
+			state.negotiatedGroup = internalState.SelectedGroup
+		}
 	default:
 		return nil, dtlserrors.ErrInvalidProtocolVersionState
 	}
@@ -218,8 +221,8 @@ func (s *State) NegotiatedVersion() protocol.Version {
 }
 
 // NegotiatedGroup returns the group used for the key exchange.
-// It is zero if the handshake did not use one, e.g. for PSK-only key exchange
-// or DTLS 1.2 session resumption.
+// It is zero before DTLS 1.3 key share selection or if the handshake did not
+// use a group, e.g. for PSK-only key exchange or DTLS 1.2 session resumption.
 func (s *State) NegotiatedGroup() elliptic.Curve {
 	return s.negotiatedGroup
 }

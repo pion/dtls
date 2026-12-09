@@ -42,7 +42,6 @@ func flight1Generate(
 	if len(cfg.LocalSignatureSchemes) == 0 && cfg.GetPSKs == nil {
 		return nil, nil, dtlserrors.ErrNoAvailableSignatureSchemes
 	}
-	state.SelectedGroup = cfg.EllipticCurves[0]
 	state.Cookie = nil
 	state.HelloRetryRequest = negotiation.RetryRequest{}
 

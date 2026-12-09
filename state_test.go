@@ -5,6 +5,7 @@ package dtls
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -113,17 +114,52 @@ func TestStateNegotiatedGroup(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			client, server := handshakePair(t,
-				append(test.clientOpts, WithMinVersion(test.version), WithMaxVersion(test.version), WithEllipticCurves(elliptic.X25519, test.group)),
-				append(test.serverOpts, WithMinVersion(test.version), WithMaxVersion(test.version), WithEllipticCurves(test.group)),
-			)
-			for _, result := range []handshakeResult{client, server} {
-				require.NoError(t, result.configErr)
-				require.NoError(t, result.handshakeError)
-				state, ok := result.conn.ConnectionState()
-				require.True(t, ok)
-				require.Equal(t, test.want, state.NegotiatedGroup())
+			client, err := DetachedClient(&net.UDPAddr{Port: 5555}, append(test.clientOpts,
+				WithMinVersion(test.version), WithMaxVersion(test.version), WithEllipticCurves(elliptic.X25519, test.group),
+			)...)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close() })
+			server, err := DetachedServer(&net.UDPAddr{Port: 4444}, append(test.serverOpts,
+				WithMinVersion(test.version), WithMaxVersion(test.version), WithEllipticCurves(test.group),
+			)...)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = server.Close() })
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, server.Start(ctx))
+			require.NoError(t, client.Start(ctx))
+
+			checkGroup := func(want elliptic.Curve) {
+				t.Helper()
+				for _, peer := range []*DetachedConn{client, server} {
+					state, ok := peer.ConnectionState()
+					require.True(t, ok)
+					require.Equal(t, want, state.NegotiatedGroup())
+				}
 			}
+			if test.version == protocol.Version1_3 {
+				deliverFlight := func(from, to *DetachedConn) {
+					t.Helper()
+					event := from.NextEvent()
+					require.Equal(t, DetachedWriteDatagrams, event.Kind)
+					require.NotEmpty(t, event.Datagrams)
+					for _, datagram := range event.Datagrams {
+						require.NoError(t, to.HandleDatagram(datagram, nil))
+					}
+				}
+				deliverFlight(client, server) // Initial ClientHello.
+				deliverFlight(server, client) // HelloRetryRequest.
+				checkGroup(0)
+				deliverFlight(client, server) // Second ClientHello.
+				deliverFlight(server, client) // ServerHello.
+				checkGroup(test.want)
+			}
+
+			pumpEarlyDataPair(t, client, server)
+			require.True(t, client.established.Load())
+			require.True(t, server.established.Load())
+			checkGroup(test.want)
 		})
 	}
 }
