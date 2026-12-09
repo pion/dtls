@@ -383,6 +383,7 @@ func applyServerPSK(flightCtx *handshakeContext, hello *handshake.MessageServerH
 	}
 	flightCtx.state.PSKOnly = mode == extension13.PSKKE
 	if flightCtx.state.PSKOnly {
+		flightCtx.state.SelectedGroup = 0
 		flightCtx.state.KeyAgreementSecret = make([]byte, psk.Hash.Size())
 	}
 	flightCtx.state.PSK = psk.Secret

@@ -15,6 +15,7 @@ import (
 	dtlsstate "github.com/pion/dtls/v4/internal/state"
 	dtlsutil "github.com/pion/dtls/v4/internal/util"
 	cryptosuite "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
+	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
 	"github.com/pion/dtls/v4/pkg/crypto/keyschedule"
 	"github.com/pion/dtls/v4/pkg/crypto/prf"
 	"github.com/pion/dtls/v4/pkg/protocol"
@@ -40,6 +41,7 @@ type State struct {
 	rrcNegotiated             bool
 	isClient                  bool
 	version                   protocol.Version
+	negotiatedGroup           elliptic.Curve
 
 	CipherSuiteID      cryptosuite.ID
 	PeerCertificates   [][]byte
@@ -147,6 +149,7 @@ type serializedState struct {
 	RRCNegotiated         bool
 	IsClient              bool
 	NegotiatedProtocol    string
+	NegotiatedGroup       elliptic.Curve
 }
 
 func generateState(active dtlsstate.Active) (*State, error) {
@@ -167,18 +170,29 @@ func generateState(active dtlsstate.Active) (*State, error) {
 		state.KeyUsage = keyUsageStats12(internalState)
 		state.masterSecret = bytes.Clone(internalState.MasterSecret)
 		state.handshakeComplete = internalState.HandshakeComplete.Load()
+		if internalState.LocalKeypair != nil {
+			state.negotiatedGroup = internalState.LocalKeypair.Curve
+		}
 		if highest, seen := common.HighestRemoteSequenceNumber(common.RemoteEpoch()); seen {
 			state.remoteSequenceNumber = highest + 1
 		}
 	case *dtlsstate.State13:
-		state.version = protocol.Version1_3
-		state.KeyUsage = keyUsageStats(internalState)
-		state.exporterMasterSecret = bytes.Clone(internalState.KeySchedule.ExporterMasterSecret)
+		state.snapshotDTLS13Fields(internalState)
 	default:
 		return nil, dtlserrors.ErrInvalidProtocolVersionState
 	}
 
 	return state, nil
+}
+
+func (s *State) snapshotDTLS13Fields(state *dtlsstate.State13) {
+	s.version = protocol.Version1_3
+	s.KeyUsage = keyUsageStats(state)
+	s.exporterMasterSecret = bytes.Clone(state.KeySchedule.ExporterMasterSecret)
+	// Before ServerHello, SelectedGroup may only be the group requested in a retry.
+	if s.remoteEpoch >= dtlsflight13.EpochHandshake {
+		s.negotiatedGroup = state.SelectedGroup
+	}
 }
 
 func snapshotCommonState(common *dtlsstate.Common) *State {
@@ -208,6 +222,13 @@ func snapshotCommonState(common *dtlsstate.Common) *State {
 // NegotiatedVersion returns the DTLS version negotiated for this connection.
 func (s *State) NegotiatedVersion() protocol.Version {
 	return s.version
+}
+
+// NegotiatedGroup returns the group used for the key exchange.
+// It is zero before DTLS 1.3 key share selection or if the handshake did not
+// use a group, e.g. for PSK-only key exchange or DTLS 1.2 session resumption.
+func (s *State) NegotiatedGroup() elliptic.Curve {
+	return s.negotiatedGroup
 }
 
 // Role indicates which side of the DTLS handshake an endpoint took.
@@ -283,6 +304,7 @@ func (s *State) serialize() (*serializedState, error) {
 		RRCNegotiated:         s.rrcNegotiated,
 		IsClient:              s.isClient,
 		NegotiatedProtocol:    s.NegotiatedProtocol,
+		NegotiatedGroup:       s.negotiatedGroup,
 		ServerName:            s.ServerName,
 		ECHAccepted:           s.ECHAccepted,
 	}, nil
@@ -329,6 +351,7 @@ func (s *State) deserialize(serialized serializedState) {
 	s.IdentityHint = serialized.IdentityHint
 	s.SessionID = serialized.SessionID
 	s.NegotiatedProtocol = serialized.NegotiatedProtocol
+	s.negotiatedGroup = serialized.NegotiatedGroup
 	s.ServerName = serialized.ServerName
 	s.ECHAccepted = serialized.ECHAccepted
 }
@@ -383,6 +406,7 @@ func (s *State) generateInternalState12(cipherSuite cryptosuite.Suite) (*dtlssta
 	}
 
 	state := &dtlsstate.State{Common: s.restoreCommonState(cipherSuite, protocol.Version1_2), MasterSecret: bytes.Clone(s.masterSecret)}
+	state.LocalKeypair = &elliptic.Keypair{Curve: s.negotiatedGroup}
 	state.HandshakeComplete.Store(true)
 	state.RemoteReplayCutoff = s.remoteSequenceNumber
 	if s.remoteSequenceNumber > 0 {
@@ -560,6 +584,7 @@ func (s *State) generateInternalState13(suite cryptosuite.Suite) (*dtlsstate.Sta
 			ExporterMasterSecret:   bytes.Clone(s.exporterMasterSecret),
 			ResumptionMasterSecret: bytes.Clone(snapshot.ResumptionMasterSecret),
 		},
+		SelectedGroup:         s.negotiatedGroup,
 		TrafficKeys:           &dtlsstate.TrafficKeyState{},
 		ReplayCutoff:          make(map[uint64]uint64),
 		HandshakeSendSequence: snapshot.HandshakeSendSequence,
