@@ -11,8 +11,12 @@ import (
 	dtlserrors "github.com/pion/dtls/v4/internal/errors"
 	dtlsstate "github.com/pion/dtls/v4/internal/state"
 	cryptosuite "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
+	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
 	"github.com/pion/dtls/v4/pkg/crypto/selfsign"
 	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/dtls/v4/pkg/protocol/extension"
+	extension13 "github.com/pion/dtls/v4/pkg/protocol/extension/dtls13"
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,6 +56,76 @@ func TestStatePreservesReturnRoutabilityCheck(t *testing.T) {
 	var restored State
 	restored.deserialize(*serialized)
 	require.True(t, restored.rrcNegotiated)
+}
+
+func TestStateNegotiatedGroup(t *testing.T) {
+	cert, err := selfsign.GenerateSelfSigned()
+	require.NoError(t, err)
+	psk := PSK{Identity: []byte("identity"), Key: []byte("0123456789abcdef")}
+	clientPSK := WithPSK(func() ([]PSK, error) { return []PSK{psk}, nil }, nil)
+	serverPSK := WithPSK(nil, func([][]byte) (*PSK, error) { return &psk, nil })
+
+	for _, test := range []struct {
+		name       string
+		version    protocol.Version
+		group      elliptic.Curve
+		want       elliptic.Curve
+		clientOpts []ClientOption
+		serverOpts []ServerOption
+	}{
+		{
+			"1.2", protocol.Version1_2, elliptic.P384, elliptic.P384,
+			[]ClientOption{WithInsecureSkipVerify(true)},
+			[]ServerOption{WithCertificates(cert)},
+		},
+		{
+			"1.2/PSK", protocol.Version1_2, elliptic.P384, 0,
+			[]ClientOption{clientPSK, WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_GCM_SHA256)},
+			[]ServerOption{serverPSK, WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_GCM_SHA256)},
+		},
+		{
+			"1.2/ECDHE_PSK", protocol.Version1_2, elliptic.P384, elliptic.P384,
+			[]ClientOption{clientPSK, WithCipherSuites(cryptosuite.TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256)},
+			[]ServerOption{serverPSK, WithCipherSuites(cryptosuite.TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256)},
+		},
+		{
+			"1.3", protocol.Version1_3, elliptic.P384, elliptic.P384,
+			[]ClientOption{WithInsecureSkipVerify(true)},
+			[]ServerOption{WithCertificates(cert)},
+		},
+		{
+			"1.3/X25519MLKEM768", protocol.Version1_3, elliptic.X25519MLKEM768, elliptic.X25519MLKEM768,
+			[]ClientOption{WithInsecureSkipVerify(true)},
+			[]ServerOption{WithCertificates(cert)},
+		},
+		{
+			"1.3/PSK_KE", protocol.Version1_3, elliptic.P384, 0,
+			[]ClientOption{clientPSK, WithClientHelloMessageHook(func(hello handshake.MessageClientHello) handshake.Message {
+				for i, ext := range hello.Extensions {
+					if ext.ExtensionType() == extension.TypePSKKeyExchangeModes {
+						hello.Extensions[i] = &extension13.PSKKeyExchangeModes{Modes: []extension13.PSKKeyExchangeMode{extension13.PSKKE}}
+					}
+				}
+
+				return &hello
+			})},
+			[]ServerOption{serverPSK},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, server := handshakePair(t,
+				append(test.clientOpts, WithMinVersion(test.version), WithMaxVersion(test.version), WithEllipticCurves(elliptic.X25519, test.group)),
+				append(test.serverOpts, WithMinVersion(test.version), WithMaxVersion(test.version), WithEllipticCurves(test.group)),
+			)
+			for _, result := range []handshakeResult{client, server} {
+				require.NoError(t, result.configErr)
+				require.NoError(t, result.handshakeError)
+				state, ok := result.conn.ConnectionState()
+				require.True(t, ok)
+				require.Equal(t, test.want, state.NegotiatedGroup())
+			}
+		})
+	}
 }
 
 func TestResume(t *testing.T) {
@@ -143,6 +217,8 @@ func TestResume(t *testing.T) {
 				restored, ok := resumedClient.ConnectionState()
 				require.True(t, ok)
 				require.Equal(t, test.version, restored.NegotiatedVersion())
+				require.NotZero(t, inspection.NegotiatedGroup())
+				require.Equal(t, inspection.NegotiatedGroup(), restored.NegotiatedGroup())
 				actual, err := restored.ExportKeyingMaterial("resume-test", nil, 32)
 				require.NoError(t, err)
 				require.Equal(t, exported, actual)

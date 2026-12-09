@@ -294,6 +294,7 @@ func (c *handshakeContext) verifyOfferedPSK(hello *handshake.MessageClientHello,
 func (c *handshakeContext) installSelectedPSK(hello *handshake.MessageClientHello, raw []byte, offer *extension13.OfferedPSKs, dhe bool, i int, psk *dtlsstate.PSK, suite dtlsconfig.CipherSuite, secret []byte, hashID crypto.Hash) error {
 	c.state.PSKOnly = !dhe
 	if c.state.PSKOnly {
+		c.state.SelectedGroup = 0
 		c.state.KeyAgreementSecret = make([]byte, hashID.Size())
 	}
 	c.state.CipherSuite = suite
