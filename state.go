@@ -177,18 +177,22 @@ func generateState(active dtlsstate.Active) (*State, error) {
 			state.remoteSequenceNumber = highest + 1
 		}
 	case *dtlsstate.State13:
-		state.version = protocol.Version1_3
-		state.KeyUsage = keyUsageStats(internalState)
-		state.exporterMasterSecret = bytes.Clone(internalState.KeySchedule.ExporterMasterSecret)
-		// Before ServerHello, SelectedGroup may only be the group requested in a retry.
-		if state.remoteEpoch >= dtlsflight13.EpochHandshake {
-			state.negotiatedGroup = internalState.SelectedGroup
-		}
+		state.snapshotDTLS13Fields(internalState)
 	default:
 		return nil, dtlserrors.ErrInvalidProtocolVersionState
 	}
 
 	return state, nil
+}
+
+func (s *State) snapshotDTLS13Fields(state *dtlsstate.State13) {
+	s.version = protocol.Version1_3
+	s.KeyUsage = keyUsageStats(state)
+	s.exporterMasterSecret = bytes.Clone(state.KeySchedule.ExporterMasterSecret)
+	// Before ServerHello, SelectedGroup may only be the group requested in a retry.
+	if s.remoteEpoch >= dtlsflight13.EpochHandshake {
+		s.negotiatedGroup = state.SelectedGroup
+	}
 }
 
 func snapshotCommonState(common *dtlsstate.Common) *State {
