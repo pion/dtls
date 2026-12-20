@@ -57,6 +57,7 @@ Pion DTLS supports DTLS 1.2 and DTLS 1.3. We welcome contributions and bug fixes
 
 * DTLS 1.2 and DTLS 1.3 client/server
 * Key Exchange via ECDHE(curve25519, nistp256, nistp384) and PSK
+* DTLS 1.3 hybrid post-quantum key exchange with `X25519MLKEM768`
 * DTLS 1.3 external PSK with `psk_ke` and `psk_dhe_ke`, supporting SHA-256 and SHA-384
 * DTLS 1.3 offers multiple PSK identities per handshake for server selection
 * Packet loss and re-ordering is handled during handshaking
