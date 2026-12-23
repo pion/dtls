@@ -324,6 +324,7 @@ func TestECDHEPSKHandshake(t *testing.T) {
 		cryptosuite.TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
 	} {
 		t.Run(id.String(), func(t *testing.T) {
+			skipIfCipherSuiteDisabledInFIPS(t, id)
 			client, server := handshakePair(t, []ClientOption{
 				WithCipherSuites(id),
 				WithPSK(func() ([]PSK, error) {

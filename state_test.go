@@ -114,6 +114,7 @@ func TestStateNegotiatedGroup(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			skipIfCurveDisabledInFIPS(t, test.group)
 			client, err := DetachedClient(&net.UDPAddr{Port: 5555}, append(test.clientOpts,
 				WithMinVersion(test.version), WithMaxVersion(test.version), WithEllipticCurves(elliptic.X25519, test.group),
 			)...)
@@ -177,6 +178,7 @@ func TestResume(t *testing.T) {
 	} {
 		for mode, binary := range map[string]bool{"State": false, "Binary": true} {
 			t.Run(test.name+"/"+mode, func(t *testing.T) {
+				skipIfCipherSuiteDisabledInFIPS(t, test.suite)
 				cert, err := selfsign.GenerateSelfSigned()
 				require.NoError(t, err)
 				client, server := handshakePair(t, []ClientOption{
