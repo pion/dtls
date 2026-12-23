@@ -453,6 +453,7 @@ func TestKeyLog(t *testing.T) {
 		for _, suite := range testCase.suites {
 			for _, scenario := range testCase.scenarios {
 				t.Run(fmt.Sprintf("%s/%s/%s", testCase.name, suite, scenario), func(t *testing.T) {
+					skipIfCipherSuiteDisabledInFIPS(t, suite)
 					testKeyLogHandshake(t, certificate, testCase.version, suite, scenario)
 				})
 			}

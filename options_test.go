@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/dsa" //nolint:staticcheck
 	"crypto/ecdh"
+	"crypto/fips140"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -30,6 +31,20 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func skipIfCipherSuiteDisabledInFIPS(t *testing.T, id cryptosuite.ID) {
+	t.Helper()
+	if fips140.Enabled() && !cipherSuiteFIPSApproved(id) {
+		t.Skipf("cipher suite %s is disabled in FIPS 140-3 mode", id)
+	}
+}
+
+func skipIfCurveDisabledInFIPS(t *testing.T, curve elliptic.Curve) {
+	t.Helper()
+	if fips140.Enabled() && len(filterFIPSCurves([]elliptic.Curve{curve})) == 0 {
+		t.Skipf("elliptic curve %s is disabled in FIPS 140-3 mode", curve)
+	}
+}
 
 func newOptionsClient(t *testing.T, opts ...ClientOption) (*Conn, error) {
 	t.Helper()
@@ -471,24 +486,24 @@ func TestOptionConfiguration(t *testing.T) {
 		expErr     error
 	}{
 		"resumed PSK client": {isClient: true, resumeOpts: []Option{
-			WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_CCM_8),
+			WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_GCM_SHA256),
 			WithPSK(func() ([]PSK, error) {
 				return []PSK{{Identity: []byte("client"), Key: []byte("key")}}, nil
 			}, nil),
 		}},
 		"resumed PSK server": {resumeOpts: []Option{
-			WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_CCM_8),
+			WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_GCM_SHA256),
 			WithPSK(nil, func(identities [][]byte) (*PSK, error) {
 				return &PSK{Identity: identities[0], Key: []byte("key")}, nil
 			}),
 		}},
-		"psk and Certificate, valid cipher suites": {serverOpts: []ServerOption{WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_CCM_8, cryptosuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256), WithPSK(nil, func(identities [][]byte) (*PSK, error) {
+		"psk and Certificate, valid cipher suites": {serverOpts: []ServerOption{WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_GCM_SHA256, cryptosuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256), WithPSK(nil, func(identities [][]byte) (*PSK, error) {
 			return &PSK{Identity: identities[0], Key: []byte("key")}, nil
 		}), WithCertificates(cert)}},
 		"psk and Certificate, no psk cipher suite": {serverOpts: []ServerOption{WithCipherSuites(cryptosuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256), WithPSK(nil, func(identities [][]byte) (*PSK, error) {
 			return &PSK{Identity: identities[0], Key: []byte("key")}, nil
 		}), WithCertificates(cert)}, expErr: dtlserrors.ErrNoAvailablePSKCipherSuite},
-		"psk and Certificate, no non-psk cipher suite": {serverOpts: []ServerOption{WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_CCM_8), WithPSK(nil, func(identities [][]byte) (*PSK, error) {
+		"psk and Certificate, no non-psk cipher suite": {serverOpts: []ServerOption{WithCipherSuites(cryptosuite.TLS_PSK_WITH_AES_128_GCM_SHA256), WithPSK(nil, func(identities [][]byte) (*PSK, error) {
 			return &PSK{Identity: identities[0], Key: []byte("key")}, nil
 		}), WithCertificates(cert)}, expErr: dtlserrors.ErrNoAvailableCertificateCipherSuite},
 		"Invalid private key":            {clientOpts: []ClientOption{WithCipherSuites(cryptosuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256), WithCertificates(tls.Certificate{Certificate: cert.Certificate, PrivateKey: dsaPrivateKey})}, expErr: dtlserrors.ErrInvalidPrivateKey},
@@ -529,7 +544,7 @@ func TestOptionConfiguration(t *testing.T) {
 				state := &State{
 					resumeToken: new(atomic.Bool),
 					isClient:    testCase.isClient, version: protocol.Version1_2,
-					CipherSuiteID: cryptosuite.TLS_PSK_WITH_AES_128_CCM_8,
+					CipherSuiteID: cryptosuite.TLS_PSK_WITH_AES_128_GCM_SHA256,
 					masterSecret:  make([]byte, 48), localEpoch: 1, remoteEpoch: 1, handshakeComplete: true,
 				}
 				var conn *Conn
