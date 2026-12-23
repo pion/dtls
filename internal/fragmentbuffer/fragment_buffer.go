@@ -19,33 +19,42 @@ const (
 	fragmentBufferMaxCount = 1000
 )
 
-type fragment struct {
-	handshakeHeader handshake.Header
-	data            []byte
+type fragmentRange struct {
+	offset int
+	data   []byte
 }
 
-type fragmentKey struct {
-	messageSequence uint16
-	fragmentOffset  uint32
+func (r fragmentRange) end() int {
+	return r.offset + len(r.data)
+}
+
+func (r fragmentRange) matches(other fragmentRange) bool {
+	start, end := max(r.offset, other.offset), min(r.end(), other.end())
+
+	return start >= end || bytes.Equal(r.data[start-r.offset:end-r.offset], other.data[start-other.offset:end-other.offset])
 }
 
 type parsedFragment struct {
 	header handshake.Header
-	data   []byte
+	fragmentRange
+
+	// On commit this fragment replaces cached ranges [first,last).
+	first, last int
+	addedBytes  int
 }
 
+// Retransmissions may use different fragment boundaries (RFC 9147 Section 5.5
+// and RFC 6347 Section 4.2.3). Store sorted, disjoint ranges so the number of
+// bytes retained is exactly the number of message bytes covered.
 type fragments struct {
-	fragmentByOffset map[uint32]*fragment
-	offsets          []uint32
-	fragmentsLength  uint32
-	handshakeLength  uint32
-	handshakeType    handshake.Type
-	epoch            uint64
+	header  handshake.Header
+	epoch   uint64
+	ranges  []fragmentRange
+	covered int
 }
 
 // FragmentBuffer stores and reassembles fragmented DTLS handshake messages.
 type FragmentBuffer struct {
-	// map of MessageSequenceNumbers that hold slices of fragments
 	cache map[uint16]*fragments
 
 	currentMessageSequenceNumber uint16
@@ -75,8 +84,8 @@ func (f *FragmentBuffer) AdvanceTo(messageSequence uint16) {
 		if cachedSequence >= messageSequence {
 			continue
 		}
-		f.totalBufferSize -= int(cachedFragments.fragmentsLength)
-		f.totalFragmentCount -= len(cachedFragments.fragmentByOffset)
+		f.totalBufferSize -= cachedFragments.covered
+		f.totalFragmentCount -= len(cachedFragments.ranges)
 		delete(f.cache, cachedSequence)
 	}
 
@@ -97,17 +106,38 @@ func (f *FragmentBuffer) Push(epoch uint64, content []byte) (PushResult, error) 
 	if err != nil {
 		return PushResult{}, err
 	}
-	if err = f.validateFragments(epoch, parsed); err != nil {
-		return PushResult{}, err
-	}
 
-	result, newFragmentCount, newBufferSize := f.prospectiveResourceUsage(parsed)
-	if f.size()+newBufferSize >= fragmentBufferMaxSize ||
-		f.totalFragmentCount+newFragmentCount > fragmentBufferMaxCount {
+	// Stage replacements against the original cache. An invalid fragment or
+	// overflow anywhere in the record must leave every message unchanged.
+	var result PushResult
+	updates := parsed[:0]
+	size, count := f.size(), f.totalFragmentCount
+	for _, candidate := range parsed {
+		sequence := candidate.header.MessageSequence
+		if f.sequenceExhausted || sequence < f.currentMessageSequenceNumber {
+			result.IsRetransmit = true
+			result.IsRetransmitStart = result.IsRetransmitStart || candidate.offset == 0
+
+			continue
+		}
+
+		keep, err := candidate.prepare(f.cache[sequence], epoch)
+		if err != nil {
+			return PushResult{}, err
+		}
+		if !keep {
+			continue
+		}
+		size += candidate.addedBytes
+		count += 1 - (candidate.last - candidate.first)
+		updates = append(updates, candidate)
+	}
+	if size >= fragmentBufferMaxSize || count > fragmentBufferMaxCount {
 		return PushResult{}, dtlserrors.ErrFragmentBufferOverflow
 	}
 
-	f.commitFragments(epoch, parsed)
+	f.commitFragments(epoch, updates)
+	f.totalBufferSize, f.totalFragmentCount = size, count
 
 	return result, nil
 }
@@ -124,167 +154,138 @@ func parseFragments(content []byte) ([]parsedFragment, error) {
 		if end > len(remaining) {
 			return nil, dtlserrors.ErrBufferTooSmall
 		}
-		parsed = append(parsed, parsedFragment{
-			header: header,
-			data:   remaining[handshake.HeaderLength:end],
-		})
+		if header.FragmentOffset > header.Length || header.FragmentLength > header.Length-header.FragmentOffset {
+			return nil, dtlserrors.ErrInvalidPacket
+		}
+		payload := fragmentRange{offset: int(header.FragmentOffset)}
+		if header.FragmentLength != 0 {
+			payload.data = remaining[handshake.HeaderLength:end]
+		}
+		// All fragments of a message must agree on its reassembled header.
+		header.FragmentOffset, header.FragmentLength = 0, header.Length
+		parsed = append(parsed, parsedFragment{header: header, fragmentRange: payload})
 		remaining = remaining[end:]
 	}
 
-	return parsed, nil
+	return normalizeFragments(parsed)
 }
 
-func (f *FragmentBuffer) validateFragments(epoch uint64, parsed []parsedFragment) error {
+// normalizeFragments checks overlaps within the record and leaves disjoint ranges.
+// If the previous fragment contains the candidate, drop the candidate without
+// trimming the previous fragment so it can still check later overlaps.
+func normalizeFragments(parsed []parsedFragment) ([]parsedFragment, error) {
 	slices.SortFunc(parsed, func(a, b parsedFragment) int {
 		if a.header.MessageSequence != b.header.MessageSequence {
 			return int(a.header.MessageSequence) - int(b.header.MessageSequence)
 		}
+		if a.offset != b.offset {
+			return a.offset - b.offset
+		}
 
-		return int(a.header.FragmentOffset) - int(b.header.FragmentOffset)
+		return len(b.data) - len(a.data)
 	})
-	for i, candidate := range parsed {
-		if err := validateFragmentBounds(candidate.header); err != nil {
-			return err
-		}
-		if err := f.validateCachedFragment(epoch, candidate); err != nil {
-			return err
-		}
-		if i == 0 || parsed[i-1].header.MessageSequence != candidate.header.MessageSequence {
-			continue
-		}
-		previous := parsed[i-1]
-		if previous.header.Type != candidate.header.Type || previous.header.Length != candidate.header.Length {
-			return dtlserrors.ErrInvalidPacket
-		}
-		if err := validateFragmentPair(previous.header, previous.data, candidate.header, candidate.data); err != nil {
-			return err
-		}
-	}
 
-	return nil
-}
-
-func (f *FragmentBuffer) validateCachedFragment(epoch uint64, candidate parsedFragment) error {
-	header := candidate.header
-	cached := f.cache[header.MessageSequence]
-	if cached == nil {
-		return nil
-	}
-	if cached.epoch != epoch || cached.handshakeType != header.Type || cached.handshakeLength != header.Length {
-		return dtlserrors.ErrInvalidPacket
-	}
-	if existing := cached.fragmentByOffset[header.FragmentOffset]; existing != nil {
-		return validateFragmentPair(existing.handshakeHeader, existing.data, header, candidate.data)
-	}
-	index, _ := slices.BinarySearch(cached.offsets, header.FragmentOffset)
-	for _, offset := range cached.offsets[max(0, index-1):min(len(cached.offsets), index+1)] {
-		existing := cached.fragmentByOffset[offset]
-		if err := validateFragmentPair(existing.handshakeHeader, existing.data, header, candidate.data); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func validateFragmentBounds(header handshake.Header) error {
-	if header.FragmentOffset > header.Length ||
-		header.FragmentLength > header.Length-header.FragmentOffset {
-		return dtlserrors.ErrInvalidPacket
-	}
-
-	return nil
-}
-
-func validateFragmentPair(existingHeader handshake.Header, existingData []byte, candidateHeader handshake.Header, candidateData []byte) error {
-	if existingHeader.FragmentOffset == candidateHeader.FragmentOffset {
-		if existingHeader != candidateHeader || !bytes.Equal(existingData, candidateData) {
-			return dtlserrors.ErrInvalidPacket
-		}
-
-		return nil
-	}
-
-	existingEnd := existingHeader.FragmentOffset + existingHeader.FragmentLength
-	candidateEnd := candidateHeader.FragmentOffset + candidateHeader.FragmentLength
-	if existingHeader.FragmentOffset < candidateEnd && candidateHeader.FragmentOffset < existingEnd {
-		return dtlserrors.ErrInvalidPacket
-	}
-
-	return nil
-}
-
-func (f *FragmentBuffer) prospectiveResourceUsage(parsed []parsedFragment) (result PushResult, newFragmentCount int, newBufferSize int) {
-	newFragments := map[fragmentKey]struct{}{}
+	ranges := parsed[:0]
 	for _, candidate := range parsed {
-		header := candidate.header
-		if f.sequenceExhausted || header.MessageSequence < f.currentMessageSequenceNumber {
-			result.IsRetransmit = true
-			result.IsRetransmitStart = result.IsRetransmitStart || header.FragmentOffset == 0
-
-			continue
-		}
-
-		if messageFragments, ok := f.cache[header.MessageSequence]; ok {
-			if _, ok = messageFragments.fragmentByOffset[header.FragmentOffset]; ok {
+		if len(ranges) != 0 && ranges[len(ranges)-1].header.MessageSequence == candidate.header.MessageSequence {
+			previous := &ranges[len(ranges)-1]
+			if previous.header != candidate.header || !previous.matches(candidate.fragmentRange) {
+				return nil, dtlserrors.ErrInvalidPacket
+			}
+			if previous.end() >= candidate.end() {
 				continue
 			}
+			if previous.end() > candidate.offset {
+				previous.data = previous.data[:candidate.offset-previous.offset]
+			}
 		}
-
-		key := fragmentKey{
-			messageSequence: header.MessageSequence,
-			fragmentOffset:  header.FragmentOffset,
-		}
-		if _, ok := newFragments[key]; !ok {
-			newFragments[key] = struct{}{}
-			newFragmentCount++
-			newBufferSize += int(header.FragmentLength)
-		}
+		ranges = append(ranges, candidate)
 	}
 
-	return result, newFragmentCount, newBufferSize
+	return ranges, nil
 }
 
-func (f *FragmentBuffer) commitFragments(epoch uint64, parsed []parsedFragment) {
-	added := map[uint16][]uint32{}
-	for _, candidate := range parsed {
-		header := candidate.header
-		if f.sequenceExhausted || header.MessageSequence < f.currentMessageSequenceNumber {
-			continue
-		}
+// prepare checks the cached message and reports whether to retain the fragment.
+func (p *parsedFragment) prepare(cached *fragments, epoch uint64) (bool, error) {
+	p.addedBytes = len(p.data)
+	if cached == nil {
+		return true, nil
+	}
+	if cached.epoch != epoch || cached.header != p.header {
+		return false, dtlserrors.ErrInvalidPacket
+	}
 
-		messageFragments, ok := f.cache[header.MessageSequence]
-		if !ok {
-			messageFragments = &fragments{fragmentByOffset: map[uint32]*fragment{}, handshakeLength: header.Length, handshakeType: header.Type, epoch: epoch}
-			f.cache[header.MessageSequence] = messageFragments
-		}
-		if _, ok = messageFragments.fragmentByOffset[header.FragmentOffset]; !ok {
-			added[header.MessageSequence] = append(added[header.MessageSequence], header.FragmentOffset)
-			messageFragments.fragmentByOffset[header.FragmentOffset] = &fragment{handshakeHeader: header, data: bytes.Clone(candidate.data)}
-			messageFragments.fragmentsLength += header.FragmentLength
-			f.totalBufferSize += int(header.FragmentLength)
-			f.totalFragmentCount++
-		}
+	ranges := cached.ranges
+	p.first, _ = slices.BinarySearchFunc(ranges, p.offset, func(r fragmentRange, offset int) int {
+		return r.end() - offset
+	})
+	p.last = p.first
+	// Empty fragments still consume a slot unless their offset is covered.
+	if len(p.data) == 0 {
+		return p.first == len(ranges) || ranges[p.first].offset > p.offset, nil
 	}
-	for sequence, offsets := range added {
-		message := f.cache[sequence]
-		message.offsets = mergeOffsets(message.offsets, offsets)
+
+	if err := p.trimOverlaps(ranges[p.first:]); err != nil {
+		return false, err
 	}
+
+	return p.addedBytes > 0, nil
 }
 
-func mergeOffsets(existing, added []uint32) []uint32 {
-	merged := slices.Grow(existing, len(added))[:len(existing)+len(added)]
-	for i, j, k := len(existing)-1, len(added)-1, len(merged)-1; j >= 0; k-- {
-		if i >= 0 && merged[i] > added[j] {
-			merged[k] = merged[i]
-			i--
-		} else {
-			merged[k] = added[j]
-			j--
+// Compare every overlapping byte. Trim the incoming range at either edge
+// and replace any cached ranges fully contained between those edges.
+func (p *parsedFragment) trimOverlaps(ranges []fragmentRange) error {
+	for _, existing := range ranges {
+		if existing.offset >= p.end() {
+			break
+		}
+		if !p.matches(existing) {
+			return dtlserrors.ErrInvalidPacket
+		}
+
+		start, end := max(p.offset, existing.offset), min(p.end(), existing.end())
+		p.addedBytes -= end - start
+		switch {
+		case existing.offset < p.offset:
+			p.data = p.data[end-p.offset:]
+			p.offset = end
+			p.first++
+			p.last++
+		case existing.end() > p.end():
+			p.data = p.data[:start-p.offset]
+
+			return nil
+		default:
+			p.last++
 		}
 	}
 
-	return merged
+	return nil
+}
+
+func (f *FragmentBuffer) commitFragments(epoch uint64, updates []parsedFragment) {
+	for len(updates) != 0 {
+		header := updates[0].header
+		message := f.cache[header.MessageSequence]
+		if message == nil {
+			message = &fragments{header: header, epoch: epoch}
+			f.cache[header.MessageSequence] = message
+		}
+
+		// Replace only the affected span, keeping cached ranges between updates.
+		first := updates[0].first
+		last := first
+		var merged []fragmentRange
+		for len(updates) != 0 && updates[0].header == header {
+			change := updates[0]
+			merged = append(merged, message.ranges[last:change.first]...)
+			merged = append(merged, fragmentRange{offset: change.offset, data: bytes.Clone(change.data)})
+			message.covered += change.addedBytes
+			last = change.last
+			updates = updates[1:]
+		}
+		message.ranges = slices.Replace(message.ranges, first, last, merged...)
+	}
 }
 
 // Pop returns the next complete handshake message and its record epoch.
@@ -293,41 +294,19 @@ func (f *FragmentBuffer) Pop() (content []byte, epoch uint64) {
 		return nil, 0
 	}
 
-	frags, ok := f.cache[f.currentMessageSequenceNumber]
-	if !ok {
+	frags := f.cache[f.currentMessageSequenceNumber]
+	if frags == nil || frags.covered != int(frags.header.Length) {
 		return nil, 0
 	}
 
-	if frags.fragmentsLength != frags.handshakeLength {
-		return nil, 0
+	content = make([]byte, handshake.HeaderLength, handshake.HeaderLength+frags.covered)
+	_, _ = frags.header.MarshalTo(content)
+	for _, frag := range frags.ranges {
+		content = append(content, frag.data...)
 	}
 
-	var rawMessage []byte
-	targetOffset := uint32(0)
-	for i := 0; i < len(frags.fragmentByOffset) && targetOffset < frags.handshakeLength; i++ {
-		if frag, ok := frags.fragmentByOffset[targetOffset]; ok {
-			rawMessage = append(rawMessage, frag.data...)
-			targetOffset = frag.handshakeHeader.FragmentOffset + frag.handshakeHeader.FragmentLength
-		} else {
-			return nil, 0
-		}
-	}
-
-	if int(frags.handshakeLength) != len(rawMessage) {
-		return nil, 0
-	}
-
-	firstHeader := frags.fragmentByOffset[0].handshakeHeader
-	firstHeader.FragmentOffset = 0
-	firstHeader.FragmentLength = firstHeader.Length
-
-	rawHeader, _ := firstHeader.Marshal()
-
-	messageEpoch := frags.epoch
-
-	f.totalBufferSize -= int(frags.fragmentsLength)
-	f.totalFragmentCount -= len(frags.fragmentByOffset)
-
+	f.totalBufferSize -= frags.covered
+	f.totalFragmentCount -= len(frags.ranges)
 	delete(f.cache, f.currentMessageSequenceNumber)
 	// Deliver the final sequence once, then treat all further input as old.
 	// Wrapping would let new content reuse an authenticated message sequence.
@@ -337,5 +316,5 @@ func (f *FragmentBuffer) Pop() (content []byte, epoch uint64) {
 		f.currentMessageSequenceNumber++
 	}
 
-	return append(rawHeader, rawMessage...), messageEpoch
+	return content, frags.epoch
 }

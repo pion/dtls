@@ -116,6 +116,111 @@ func TestFragmentBufferDuplicateBatch(t *testing.T) {
 	assert.ErrorIs(t, err, dtlserrors.ErrInvalidPacket)
 }
 
+func clientHelloFragments(t *testing.T, body []byte) func(uint32, uint32) []byte {
+	t.Helper()
+
+	return func(start, end uint32) []byte {
+		t.Helper()
+		header := handshake.Header{
+			Type:            handshake.TypeClientHello,
+			MessageSequence: 1,
+			Length:          uint32(len(body)), //nolint:gosec // Test messages fit in 24 bits.
+			FragmentOffset:  start,
+			FragmentLength:  end - start,
+		}
+		raw, err := header.Marshal()
+		require.NoError(t, err)
+
+		return append(raw, body[start:end]...)
+	}
+}
+
+func TestFragmentBufferRefragmentedClientHello(t *testing.T) {
+	// The original [0, 1383) fragment was lost. The retransmission uses
+	// smaller fragments, with the last one covering the original tail.
+	buffer := New()
+	buffer.AdvanceTo(1)
+	body := make([]byte, 1409)
+	for i := range body {
+		body[i] = byte(i % 251) //nolint:gosec // Bounded by the modulus.
+	}
+	fragment := clientHelloFragments(t, body)
+	for _, content := range [][]byte{fragment(1383, 1409), fragment(1383, 1409), fragment(0, 1163)} {
+		_, err := buffer.Push(0, content)
+		require.NoError(t, err)
+		message, _ := buffer.Pop()
+		require.Nil(t, message)
+	}
+	assert.Equal(t, 1189, buffer.size())
+	_, err := buffer.Push(0, fragment(1163, 1409))
+	require.NoError(t, err)
+	assert.Equal(t, 1409, buffer.size())
+	assert.Equal(t, 2, buffer.totalFragmentCount)
+	message, _ := buffer.Pop()
+	assert.Equal(t, fragment(0, 1409), message)
+	assert.Zero(t, buffer.size())
+	assert.Zero(t, buffer.totalFragmentCount)
+}
+
+func TestFragmentBufferOverlappingRanges(t *testing.T) {
+	body := []byte("0123456789")
+	fragment := clientHelloFragments(t, body)
+	for _, test := range []struct {
+		name    string
+		initial []byte
+		retry   []byte
+		covered int
+	}{
+		{
+			name:    "overlap hides a gap despite lengths summing to ten",
+			initial: append(fragment(0, 5), fragment(3, 8)...),
+			retry:   fragment(5, 10),
+			covered: 8,
+		},
+		{
+			name:    "longer fragment at the same offset",
+			initial: fragment(0, 4),
+			retry:   append(fragment(0, 2), fragment(0, 10)...),
+			covered: 4,
+		},
+		{
+			name:    "partial overlap at both edges covers a middle range",
+			initial: append(append(fragment(7, 10), fragment(4, 6)...), fragment(0, 3)...),
+			retry:   fragment(1, 9),
+			covered: 8,
+		},
+		{
+			name:    "two replacements in one record",
+			initial: append(fragment(1, 3), fragment(7, 9)...),
+			retry:   append(fragment(4, 10), fragment(0, 5)...),
+			covered: 4,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			buffer := New()
+			buffer.AdvanceTo(1)
+			_, err := buffer.Push(7, test.initial)
+			require.NoError(t, err)
+			assert.Equal(t, test.covered, buffer.size())
+			message, _ := buffer.Pop()
+			require.Nil(t, message)
+
+			_, err = buffer.Push(7, test.retry)
+			require.NoError(t, err)
+			count := buffer.totalFragmentCount
+			_, err = buffer.Push(7, fragment(1, 9))
+			require.NoError(t, err)
+			assert.Equal(t, count, buffer.totalFragmentCount)
+			assert.Equal(t, len(body), buffer.size())
+			message, epoch := buffer.Pop()
+			assert.Equal(t, fragment(0, 10), message)
+			assert.Equal(t, uint64(7), epoch)
+			assert.Zero(t, buffer.size())
+			assert.Zero(t, buffer.totalFragmentCount)
+		})
+	}
+}
+
 func TestFragmentBufferCachedNeighbors(t *testing.T) {
 	buffer := New()
 	header := func(offset, length uint32) handshake.Header {
@@ -124,13 +229,18 @@ func TestFragmentBufferCachedNeighbors(t *testing.T) {
 	_, err := buffer.Push(0, marshalHandshakeContent(t, header(6, 2), header(2, 2)))
 	require.NoError(t, err)
 	for _, candidate := range []handshake.Header{header(0, 3), header(3, 2), header(4, 3)} {
-		_, err = buffer.Push(0, marshalHandshakeContent(t, candidate))
+		content := marshalHandshakeContent(t, candidate)
+		for i := handshake.HeaderLength; i < len(content); i++ {
+			content[i] = 1
+		}
+		_, err = buffer.Push(0, content)
 		require.ErrorIs(t, err, dtlserrors.ErrInvalidPacket)
-		assert.Equal(t, []uint32{2, 6}, buffer.cache[0].offsets)
+		assert.Equal(t, 2, buffer.totalFragmentCount)
+		assert.Equal(t, 4, buffer.size())
 	}
 	_, err = buffer.Push(0, marshalHandshakeContent(t, header(8, 2), header(0, 2), header(4, 2)))
 	require.NoError(t, err)
-	assert.Equal(t, []uint32{0, 2, 4, 6, 8}, buffer.cache[0].offsets)
+	assert.Equal(t, 5, buffer.totalFragmentCount)
 	content, _ := buffer.Pop()
 	assert.Equal(t, marshalHandshakeContent(t, header(0, 10)), content)
 }
@@ -221,8 +331,9 @@ func TestFragmentBuffer_InvalidFragmentDoesNotMutateCache(t *testing.T) {
 			}(),
 		},
 		{
-			name:  "overlap",
-			epoch: 7,
+			name:      "conflicting overlap",
+			epoch:     7,
+			alterData: true,
 			header: func() handshake.Header {
 				header := completionHeader
 				header.FragmentOffset = 1
@@ -247,14 +358,14 @@ func TestFragmentBuffer_InvalidFragmentDoesNotMutateCache(t *testing.T) {
 
 			candidate := marshalHandshakeContent(t, test.header)
 			if test.alterData {
-				candidate[len(candidate)-1] = 1
+				candidate[handshake.HeaderLength] = 1
 			}
 			_, err = fragmentBuffer.Push(test.epoch, candidate)
 			assert.ErrorIs(t, err, dtlserrors.ErrInvalidPacket)
 			assert.Equal(t, 2, fragmentBuffer.totalBufferSize)
 			assert.Equal(t, 1, fragmentBuffer.totalFragmentCount)
 			require.Len(t, fragmentBuffer.cache, 1)
-			assert.Equal(t, base[handshake.HeaderLength:], fragmentBuffer.cache[0].fragmentByOffset[0].data)
+			assert.Equal(t, base[handshake.HeaderLength:], fragmentBuffer.cache[0].ranges[0].data)
 
 			_, err = fragmentBuffer.Push(7, marshalHandshakeContent(t, completionHeader))
 			require.NoError(t, err)
@@ -285,22 +396,86 @@ func TestFragmentBuffer_InvalidMetadataWithinBatchDoesNotCommit(t *testing.T) {
 	assert.Zero(t, fragmentBuffer.totalFragmentCount)
 }
 
-func TestFragmentBuffer_OverlapWithinBatchDoesNotCommit(t *testing.T) {
-	fragmentBuffer := New()
-	first := handshake.Header{
-		Type:           handshake.TypeCertificate,
-		Length:         4,
-		FragmentLength: 3,
-	}
-	second := first
-	second.FragmentOffset = 2
-	second.FragmentLength = 2
-
-	_, err := fragmentBuffer.Push(7, marshalHandshakeContent(t, first, second))
+func TestFragmentBuffer_ConflictingOverlapWithinBatchDoesNotCommit(t *testing.T) {
+	buffer := New()
+	fragment := clientHelloFragments(t, []byte("0123456789"))
+	// The last fragment conflicts with the first, but not its immediate neighbor.
+	batch := append(fragment(0, 8), fragment(2, 3)...)
+	conflict := fragment(6, 10)
+	conflict[handshake.HeaderLength] ^= 1
+	_, err := buffer.Push(7, append(batch, conflict...))
 	assert.ErrorIs(t, err, dtlserrors.ErrInvalidPacket)
-	assert.Empty(t, fragmentBuffer.cache)
-	assert.Zero(t, fragmentBuffer.totalBufferSize)
-	assert.Zero(t, fragmentBuffer.totalFragmentCount)
+	assert.Empty(t, buffer.cache)
+	assert.Zero(t, buffer.size())
+	assert.Zero(t, buffer.totalFragmentCount)
+}
+
+func TestFragmentBufferConflictingCachedOverlap(t *testing.T) {
+	buffer := New()
+	fragment := clientHelloFragments(t, []byte("0123456789"))
+	_, err := buffer.Push(7, append(fragment(2, 4), fragment(7, 9)...))
+	require.NoError(t, err)
+
+	// A conflict in the second cached range must also roll back the first
+	// fragment of this record.
+	conflict := fragment(2, 9)
+	conflict[len(conflict)-1] ^= 1
+	_, err = buffer.Push(7, append(fragment(0, 2), conflict...))
+	require.ErrorIs(t, err, dtlserrors.ErrInvalidPacket)
+	assert.Equal(t, 4, buffer.size())
+	assert.Equal(t, 2, buffer.totalFragmentCount)
+
+	_, err = buffer.Push(7, fragment(2, 10))
+	require.NoError(t, err)
+	assert.Equal(t, 8, buffer.size())
+	assert.Equal(t, 1, buffer.totalFragmentCount)
+	buffer.AdvanceTo(2)
+	assert.Zero(t, buffer.size())
+	assert.Zero(t, buffer.totalFragmentCount)
+}
+
+func TestFragmentBufferOverlapAtSizeLimit(t *testing.T) {
+	buffer := New()
+	fragment := clientHelloFragments(t, make([]byte, fragmentBufferMaxSize))
+	_, err := buffer.Push(0, fragment(0, fragmentBufferMaxSize-2))
+	require.NoError(t, err)
+
+	// Only one byte of this retransmission is new.
+	_, err = buffer.Push(0, fragment(fragmentBufferMaxSize-4, fragmentBufferMaxSize-1))
+	require.NoError(t, err)
+	assert.Equal(t, fragmentBufferMaxSize-1, buffer.size())
+	_, err = buffer.Push(0, fragment(fragmentBufferMaxSize-4, fragmentBufferMaxSize))
+	require.ErrorIs(t, err, dtlserrors.ErrFragmentBufferOverflow)
+	assert.Equal(t, fragmentBufferMaxSize-1, buffer.size())
+	assert.Equal(t, 2, buffer.totalFragmentCount)
+}
+
+func TestFragmentBufferEmptyFragmentCoverage(t *testing.T) {
+	fragment := clientHelloFragments(t, []byte("012345"))
+	for _, test := range []struct {
+		name   string
+		offset uint32
+		count  int
+	}{
+		{"at range end", 2, 1},
+		{"in gap", 3, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			empty := fragment(test.offset, test.offset)
+			for _, records := range [][][]byte{
+				{append(fragment(0, 2), empty...)},
+				{fragment(0, 2), empty},
+			} {
+				buffer := New()
+				for _, record := range records {
+					_, err := buffer.Push(0, record)
+					require.NoError(t, err)
+				}
+				assert.Equal(t, test.count, buffer.totalFragmentCount)
+				assert.Equal(t, 2, buffer.size())
+			}
+		})
+	}
 }
 
 func TestFragmentBuffer_ExactDuplicateDoesNotConsumeResources(t *testing.T) {
@@ -327,20 +502,47 @@ func TestFragmentBuffer_ExactDuplicateDoesNotConsumeResources(t *testing.T) {
 }
 
 func TestFragmentBuffer_CountOverflowDoesNotCommit(t *testing.T) {
-	fragmentBuffer := New()
-	headers := make([]handshake.Header, fragmentBufferMaxCount+1)
-	for i := range headers {
-		headers[i] = handshake.Header{
-			Type:            handshake.TypeCertificate,
-			MessageSequence: uint16(i), //nolint:gosec // The test count is bounded to 1001.
-		}
-	}
+	for _, test := range []struct {
+		name   string
+		length uint32
+	}{
+		{"empty message", 0},
+		{"empty fragment of nonempty message", 100},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			buffer := New()
+			headers := make([]handshake.Header, fragmentBufferMaxCount+1)
+			for i := range headers {
+				headers[i] = handshake.Header{
+					Type:            handshake.TypeCertificate,
+					MessageSequence: uint16(i), //nolint:gosec // The test count is bounded to 1001.
+					Length:          test.length,
+				}
+			}
 
-	_, err := fragmentBuffer.Push(0, marshalHandshakeContent(t, headers...))
-	assert.ErrorIs(t, err, dtlserrors.ErrFragmentBufferOverflow)
-	assert.Empty(t, fragmentBuffer.cache)
-	assert.Zero(t, fragmentBuffer.totalBufferSize)
-	assert.Zero(t, fragmentBuffer.totalFragmentCount)
+			// A single overflowing record must be rejected in full.
+			_, err := buffer.Push(0, marshalHandshakeContent(t, headers...))
+			require.ErrorIs(t, err, dtlserrors.ErrFragmentBufferOverflow)
+			assert.Empty(t, buffer.cache)
+			assert.Zero(t, buffer.size())
+			assert.Zero(t, buffer.totalFragmentCount)
+
+			// In separate records, only the last one exceeds the limit.
+			for _, header := range headers[:fragmentBufferMaxCount] {
+				_, err = buffer.Push(0, marshalHandshakeContent(t, header))
+				require.NoError(t, err)
+			}
+			_, err = buffer.Push(0, marshalHandshakeContent(t, headers[fragmentBufferMaxCount]))
+			require.ErrorIs(t, err, dtlserrors.ErrFragmentBufferOverflow)
+			assert.Len(t, buffer.cache, fragmentBufferMaxCount)
+			assert.Equal(t, fragmentBufferMaxCount, buffer.totalFragmentCount)
+			assert.Zero(t, buffer.size())
+			for _, message := range buffer.cache {
+				require.Len(t, message.ranges, 1)
+				require.Nil(t, message.ranges[0].data)
+			}
+		})
+	}
 }
 
 func TestFragmentBuffer_ClonesRetainedPayload(t *testing.T) {
