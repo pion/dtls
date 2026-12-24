@@ -175,3 +175,39 @@ func TestClientHandshakeCompletesBeforeFinishedACK(t *testing.T) {
 		require.Equal(t, acks, filtered.acks.Load(), "ACK must stop final-flight retransmission")
 	})
 }
+
+type blockedWriteConn struct {
+	net.PacketConn
+	blocked atomic.Bool
+	closed  chan struct{}
+}
+
+func (c *blockedWriteConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if !c.blocked.Load() {
+		return c.PacketConn.WriteTo(b, addr)
+	}
+	<-c.closed
+
+	return 0, net.ErrClosed
+}
+
+func (c *blockedWriteConn) Close() error {
+	close(c.closed)
+
+	return c.PacketConn.Close()
+}
+
+func TestCloseWithBlockedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ca, cb := packetPipe()
+		conn := &blockedWriteConn{PacketConn: ca, closed: make(chan struct{})}
+		client, server, err := pipeConn(conn, cb)
+		require.NoError(t, err)
+		defer func() { _ = server.Close() }()
+
+		conn.blocked.Store(true)
+		start := time.Now()
+		require.NoError(t, client.Close())
+		require.Equal(t, closeNotifyTimeout, time.Since(start))
+	})
+}

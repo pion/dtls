@@ -3797,6 +3797,8 @@ func (c *Conn) translateHandshakeCtxError(err error) error {
 	return fmt.Errorf("handshake failed: %w", err)
 }
 
+const closeNotifyTimeout = 5 * time.Second
+
 func (c *Conn) close(byUser bool) error {
 	c.closeLock.Lock()
 	cancelHandshaker := c.cancelHandshaker
@@ -3822,7 +3824,12 @@ func (c *Conn) close(byUser bool) error {
 		if byUser {
 			// Discard error from notify() to return non-error on user Close()
 			// even if the underlying connection is already closed.
-			_ = c.notify(context.Background(), alert.Warning, alert.CloseNotify)
+			ctx, cancel := context.WithTimeout(context.Background(), closeNotifyTimeout)
+			go func() {
+				defer cancel()
+				_ = c.notify(ctx, alert.Warning, alert.CloseNotify)
+			}()
+			<-ctx.Done()
 		}
 		if !c.exporting.Load() {
 			c.clearConnectionIDs()
