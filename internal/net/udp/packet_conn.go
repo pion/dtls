@@ -265,20 +265,8 @@ func (l *listener) getConn(raddr net.Addr, buf []byte) (*PacketConn, bool, error
 	if l.classify != nil {
 		clientHello, protected = l.classify(buf)
 	}
-	if l.datagramRouter != nil {
-		if cid, ok := l.datagramRouter(buf); ok {
-			l.routesMu.RLock()
-			conn := l.cids[cid]
-			l.routesMu.RUnlock()
-			if conn == nil || conn.closing.Load() {
-				return nil, false, nil
-			}
-			if protected {
-				conn.established.Store(true)
-			}
-
-			return conn, true, nil
-		}
+	if conn, routed := l.routeByCID(buf, protected); routed {
+		return conn, conn != nil, nil
 	}
 
 	key := keyForAddress(raddr)
@@ -286,16 +274,7 @@ func (l *listener) getConn(raddr net.Addr, buf []byte) (*PacketConn, bool, error
 	conn := l.addresses[key]
 	l.routesMu.RUnlock()
 	if conn != nil {
-		if protected {
-			conn.established.Store(true)
-		}
-		if !clientHello || !conn.established.Load() || conn.closing.Load() {
-			return conn, !conn.closing.Load(), nil
-		}
-		// The peer restarted its handshake from an address whose previous
-		// session is established (RFC 6347 §4.2.8). Give the address to a new
-		// conn; the old conn stays reachable through its CIDs.
-		return l.acceptConn(raddr, key, true)
+		return l.routeKnownAddress(conn, raddr, key, clientHello, protected)
 	}
 	if !l.accepting.Load() {
 		return nil, false, ErrClosedListener
@@ -305,6 +284,45 @@ func (l *listener) getConn(raddr net.Addr, buf []byte) (*PacketConn, bool, error
 	}
 
 	return l.acceptConn(raddr, key, false)
+}
+
+// routeByCID looks up the conn owning the receive CID in buf. routed reports
+// whether a CID was present; a nil conn with routed set means the datagram
+// must be dropped (unknown or closing conn).
+func (l *listener) routeByCID(buf []byte, protected bool) (conn *PacketConn, routed bool) {
+	if l.datagramRouter == nil {
+		return nil, false
+	}
+	cid, ok := l.datagramRouter(buf)
+	if !ok {
+		return nil, false
+	}
+	l.routesMu.RLock()
+	conn = l.cids[cid]
+	l.routesMu.RUnlock()
+	if conn == nil || conn.closing.Load() {
+		return nil, true
+	}
+	if protected {
+		conn.established.Store(true)
+	}
+
+	return conn, true
+}
+
+// routeKnownAddress routes a datagram from raddr to conn, the conn currently
+// owning key.
+func (l *listener) routeKnownAddress(conn *PacketConn, raddr net.Addr, key addressKey, clientHello, protected bool) (*PacketConn, bool, error) {
+	if protected {
+		conn.established.Store(true)
+	}
+	if !clientHello || !conn.established.Load() || conn.closing.Load() {
+		return conn, !conn.closing.Load(), nil
+	}
+	// The peer restarted its handshake from an address whose previous
+	// session is established (RFC 6347 §4.2.8). Give the address to a new
+	// conn; the old conn stays reachable through its CIDs.
+	return l.acceptConn(raddr, key, true)
 }
 
 // acceptConn creates a conn for key. If replace is set, an established conn
@@ -317,7 +335,7 @@ func (l *listener) acceptConn(raddr net.Addr, key addressKey, replace bool) (*Pa
 	}
 	l.routesMu.Lock()
 	defer l.routesMu.Unlock()
-	if conn := l.addresses[key]; conn != nil && !(replace && conn.established.Load()) {
+	if conn := l.addresses[key]; conn != nil && (!replace || !conn.established.Load()) {
 		return conn, !conn.closing.Load(), nil
 	}
 	conn := l.newPacketConn(raddr)

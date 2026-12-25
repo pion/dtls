@@ -47,22 +47,22 @@ func packetListenerOptions(config *dtlsConfig) []udp.ListenerOption {
 func classifyDatagram(packet []byte, cidLength int) (clientHello, protected bool) {
 	pkts, _ := recordlayer.UnpackDatagram(packet, recordlayer.UnpackDatagramConfig{CIDLength: cidLength})
 	for i, raw := range pkts {
-		h, err := recordlayer.ParseRecord(raw, cidLength)
+		hdr, err := recordlayer.ParseRecord(raw, cidLength)
 		if err != nil {
 			continue
 		}
-		if h.IsUnified() {
-			protected = protected || h.EpochLow() != 0
+		if hdr.IsUnified() {
+			protected = protected || hdr.EpochLow() != 0
 
 			continue
 		}
-		if h.Epoch() >= 1 {
+		if hdr.Epoch() >= 1 {
 			protected = true
 
 			continue
 		}
-		if i == 0 && h.ContentType() == protocol.ContentTypeHandshake {
-			payload := h.Payload()
+		if i == 0 && hdr.ContentType() == protocol.ContentTypeHandshake {
+			payload := hdr.Payload()
 			clientHello = len(payload) > 0 && payload[0] == byte(handshake.TypeClientHello)
 		}
 	}

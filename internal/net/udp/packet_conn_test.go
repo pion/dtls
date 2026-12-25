@@ -807,44 +807,44 @@ func TestListenerRoutesClientHelloFromEstablishedAddress(t *testing.T) {
 	network, addr := getConfig()
 	pl, err := listenAddr(network, addr, WithDatagramClassifier(testClassifier))
 	assert.NoError(t, err)
-	l, ok := pl.(*listener)
+	ln, ok := pl.(*listener)
 	assert.True(t, ok)
-	defer func() { assert.NoError(t, l.Close()) }()
+	defer func() { assert.NoError(t, ln.Close()) }()
 
 	raddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5000}
-	first, ok, err := l.getConn(raddr, []byte("H"))
+	first, ok, err := ln.getConn(raddr, []byte("H"))
 	assert.NoError(t, err)
 	assert.True(t, ok)
 
 	// Not established yet: a retransmitted ClientHello stays on the same conn.
-	again, ok, err := l.getConn(raddr, []byte("H"))
+	again, ok, err := ln.getConn(raddr, []byte("H"))
 	assert.NoError(t, err)
 	assert.True(t, ok)
 	assert.Same(t, first, again, "retransmitted ClientHello must reach an in-progress conn")
 
 	// Peer completes the handshake: its protected records mark the conn established.
-	conn, ok, err := l.getConn(raddr, []byte("E"))
+	conn, ok, err := ln.getConn(raddr, []byte("E"))
 	assert.NoError(t, err)
 	assert.True(t, ok)
 	assert.Same(t, first, conn)
 	assert.True(t, first.established.Load())
 
 	// A fresh ClientHello from the same address must get a new conn.
-	restarted, ok, err := l.getConn(raddr, []byte("H"))
+	restarted, ok, err := ln.getConn(raddr, []byte("H"))
 	assert.NoError(t, err)
 	assert.True(t, ok)
 	assert.NotSame(t, first, restarted, "ClientHello from established address must create a new conn")
 	assert.False(t, first.closing.Load(), "old conn must stay open when the new ClientHello arrives")
 
 	// Address route now belongs to the new conn; ordinary traffic goes there.
-	conn, ok, err = l.getConn(raddr, []byte("R"))
+	conn, ok, err = ln.getConn(raddr, []byte("R"))
 	assert.NoError(t, err)
 	assert.True(t, ok)
 	assert.Same(t, restarted, conn)
 
 	// Closing the old conn must not remove the new conn's address route.
 	assert.NoError(t, first.Close())
-	conn, ok, err = l.getConn(raddr, []byte("R"))
+	conn, ok, err = ln.getConn(raddr, []byte("R"))
 	assert.NoError(t, err)
 	assert.True(t, ok)
 	assert.Same(t, restarted, conn)
@@ -861,20 +861,20 @@ func TestListenerKeepsNonEstablishedAddressRoute(t *testing.T) {
 	network, addr := getConfig()
 	pl, err := listenAddr(network, addr, WithDatagramClassifier(testClassifier))
 	assert.NoError(t, err)
-	l, ok := pl.(*listener)
+	ln, ok := pl.(*listener)
 	assert.True(t, ok)
-	defer func() { assert.NoError(t, l.Close()) }()
+	defer func() { assert.NoError(t, ln.Close()) }()
 
 	raddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5001}
-	first, _, err := l.getConn(raddr, []byte("H"))
+	first, _, err := ln.getConn(raddr, []byte("H"))
 	assert.NoError(t, err)
 	for range 3 {
-		conn, ok, err := l.getConn(raddr, []byte("H"))
-		assert.NoError(t, err)
+		conn, ok, getErr := ln.getConn(raddr, []byte("H"))
+		assert.NoError(t, getErr)
 		assert.True(t, ok)
 		assert.Same(t, first, conn, "ClientHello retransmissions before establishment must not create conns")
 	}
-	conn, _, err := l.getConn(raddr, []byte("R"))
+	conn, _, err := ln.getConn(raddr, []byte("R"))
 	assert.NoError(t, err)
 	assert.Same(t, first, conn)
 	assert.NoError(t, first.Close())
