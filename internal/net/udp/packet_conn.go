@@ -64,6 +64,7 @@ type listener struct {
 	doneOnce          sync.Once
 	acceptFilter      func([]byte) bool
 	datagramRouter    func([]byte) (string, bool)
+	classify          func([]byte) (clientHello, protected bool)
 	receiveBufferSize int
 	backlog           int
 
@@ -178,6 +179,15 @@ func WithDatagramRouter(router func([]byte) (string, bool)) ListenerOption {
 	}
 }
 
+// WithDatagramClassifier sets the function that reports whether a datagram
+// starts a new handshake (clientHello) and whether it is protected at epoch 1
+// or later (protected), which shows the peer completed key exchange.
+func WithDatagramClassifier(classify func([]byte) (clientHello, protected bool)) ListenerOption {
+	return func(l *listener) {
+		l.classify = classify
+	}
+}
+
 // WithReceiveBufferSize sets the size of the buffer used to read incoming datagrams.
 func WithReceiveBufferSize(size int) ListenerOption {
 	return func(l *listener) {
@@ -251,17 +261,12 @@ func (l *listener) readLoop() {
 
 // getConn gets an existing connection or creates a new one.
 func (l *listener) getConn(raddr net.Addr, buf []byte) (*PacketConn, bool, error) {
-	if l.datagramRouter != nil {
-		if cid, ok := l.datagramRouter(buf); ok {
-			l.routesMu.RLock()
-			conn := l.cids[cid]
-			l.routesMu.RUnlock()
-			if conn == nil || conn.closing.Load() {
-				return nil, false, nil
-			}
-
-			return conn, true, nil
-		}
+	var clientHello, protected bool
+	if l.classify != nil {
+		clientHello, protected = l.classify(buf)
+	}
+	if conn, routed := l.routeByCID(buf, protected); routed {
+		return conn, conn != nil, nil
 	}
 
 	key := keyForAddress(raddr)
@@ -269,7 +274,7 @@ func (l *listener) getConn(raddr net.Addr, buf []byte) (*PacketConn, bool, error
 	conn := l.addresses[key]
 	l.routesMu.RUnlock()
 	if conn != nil {
-		return conn, !conn.closing.Load(), nil
+		return l.routeKnownAddress(conn, raddr, key, clientHello, protected)
 	}
 	if !l.accepting.Load() {
 		return nil, false, ErrClosedListener
@@ -278,10 +283,51 @@ func (l *listener) getConn(raddr net.Addr, buf []byte) (*PacketConn, bool, error
 		return nil, false, nil
 	}
 
-	return l.acceptConn(raddr, key)
+	return l.acceptConn(raddr, key, false)
 }
 
-func (l *listener) acceptConn(raddr net.Addr, key addressKey) (*PacketConn, bool, error) {
+// routeByCID looks up the conn owning the receive CID in buf. routed reports
+// whether a CID was present; a nil conn with routed set means the datagram
+// must be dropped (unknown or closing conn).
+func (l *listener) routeByCID(buf []byte, protected bool) (conn *PacketConn, routed bool) {
+	if l.datagramRouter == nil {
+		return nil, false
+	}
+	cid, ok := l.datagramRouter(buf)
+	if !ok {
+		return nil, false
+	}
+	l.routesMu.RLock()
+	conn = l.cids[cid]
+	l.routesMu.RUnlock()
+	if conn == nil || conn.closing.Load() {
+		return nil, true
+	}
+	if protected {
+		conn.established.Store(true)
+	}
+
+	return conn, true
+}
+
+// routeKnownAddress routes a datagram from raddr to conn, the conn currently
+// owning key.
+func (l *listener) routeKnownAddress(conn *PacketConn, raddr net.Addr, key addressKey, clientHello, protected bool) (*PacketConn, bool, error) {
+	if protected {
+		conn.established.Store(true)
+	}
+	if !clientHello || !conn.established.Load() || conn.closing.Load() {
+		return conn, !conn.closing.Load(), nil
+	}
+	// The peer restarted its handshake from an address whose previous
+	// session is established (RFC 6347 §4.2.8). Give the address to a new
+	// conn; the old conn stays reachable through its CIDs.
+	return l.acceptConn(raddr, key, true)
+}
+
+// acceptConn creates a conn for key. If replace is set, an established conn
+// currently owning key is displaced; otherwise the existing owner is returned.
+func (l *listener) acceptConn(raddr net.Addr, key addressKey, replace bool) (*PacketConn, bool, error) {
 	l.acceptMu.Lock()
 	defer l.acceptMu.Unlock()
 	if !l.accepting.Load() {
@@ -289,7 +335,7 @@ func (l *listener) acceptConn(raddr net.Addr, key addressKey) (*PacketConn, bool
 	}
 	l.routesMu.Lock()
 	defer l.routesMu.Unlock()
-	if conn := l.addresses[key]; conn != nil {
+	if conn := l.addresses[key]; conn != nil && (!replace || !conn.established.Load()) {
 		return conn, !conn.closing.Load(), nil
 	}
 	conn := l.newPacketConn(raddr)
@@ -313,8 +359,9 @@ func (l *listener) acceptConn(raddr net.Addr, key addressKey) (*PacketConn, bool
 type PacketConn struct {
 	listener *listener
 
-	closing atomic.Bool
-	raddr   atomic.Value // net.Addr
+	closing     atomic.Bool
+	established atomic.Bool  // set once a protected record arrives from the peer
+	raddr       atomic.Value // net.Addr
 
 	cids    map[string]struct{}
 	address addressKey
