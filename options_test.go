@@ -654,14 +654,32 @@ func TestDefaultEllipticCurves(t *testing.T) {
 	client, err := buildClientConfig()
 	require.NoError(t, err)
 	assert.Equal(t, defaultClientCurves, defaultEllipticCurves(client))
+	assert.Equal(t, []elliptic.Curve{
+		elliptic.P384,
+		elliptic.X25519MLKEM768,
+		elliptic.X25519,
+		elliptic.P256,
+	}, defaultEllipticCurves(client))
 
 	earlyDataClient, err := buildClientConfig(WithSessionStore(&earlyDataTestStore{}, WithMaxEarlyDataSize(32)))
 	require.NoError(t, err)
 	assert.Equal(t, defaultCurves, defaultEllipticCurves(earlyDataClient))
+	assert.Equal(t, []elliptic.Curve{
+		elliptic.X25519MLKEM768,
+		elliptic.P384,
+		elliptic.X25519,
+		elliptic.P256,
+	}, defaultEllipticCurves(earlyDataClient))
 
 	server, err := buildServerConfig()
 	require.NoError(t, err)
 	assert.Equal(t, defaultCurves, defaultEllipticCurves(server))
+	assert.Equal(t, []elliptic.Curve{
+		elliptic.X25519MLKEM768,
+		elliptic.P384,
+		elliptic.X25519,
+		elliptic.P256,
+	}, defaultEllipticCurves(server))
 }
 
 func TestCertificateRequestMessageHook(t *testing.T) {

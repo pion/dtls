@@ -661,15 +661,15 @@ const (
 var (
 	defaultCurves = []elliptic.Curve{ //nolint:gochecknoglobals
 		elliptic.X25519MLKEM768,
+		elliptic.P384,
 		elliptic.X25519,
 		elliptic.P256,
-		elliptic.P384,
 	}
 	defaultClientCurves = []elliptic.Curve{ //nolint:gochecknoglobals
-		elliptic.X25519,
-		elliptic.X25519MLKEM768,
-		elliptic.P256,
 		elliptic.P384,
+		elliptic.X25519MLKEM768,
+		elliptic.X25519,
+		elliptic.P256,
 	}
 )
 
@@ -762,7 +762,7 @@ func effectiveReplayProtectionWindow(replayProtectionWindow int) int {
 
 // defaultEllipticCurves returns the curve preference used when none is set.
 //
-// Clients lead with X25519, so the first ClientHello carries one small key
+// Clients lead with P-384, so the first ClientHello carries one small key
 // share and fits in one datagram: some DTLS servers drop a fragmented first
 // ClientHello. Servers lead with X25519MLKEM768 and request it with a
 // HelloRetryRequest when the client offered it without a key share.
