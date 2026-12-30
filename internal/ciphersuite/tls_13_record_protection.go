@@ -11,6 +11,7 @@ import (
 	"hash"
 
 	dtlserrors "github.com/pion/dtls/v4/internal/errors"
+	"github.com/pion/dtls/v4/pkg/crypto/ccm"
 	"github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
 	"github.com/pion/dtls/v4/pkg/crypto/keyschedule"
 	"github.com/pion/dtls/v4/pkg/protocol"
@@ -25,8 +26,10 @@ const (
 
 	tls13AEADWriteIVLen  = 12
 	tls13AES128GCMKeyLen = 16
+	tls13AES128CCMKeyLen = 16
 	tls13AES256GCMKeyLen = 32
 	tls13AESGCMTagLen    = 16
+	tls13AESCCMTagLen    = 16
 
 	tls13ChaCha20Poly1305KeyLen = chacha20poly1305.KeySize
 	tls13ChaCha20Poly1305TagLen = chacha20poly1305.Overhead
@@ -62,6 +65,25 @@ func newAESGCMRecordTrafficProtection13(hashFunc func() hash.Hash, trafficSecret
 	}
 
 	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+
+	return &recordTrafficProtection13{aead: aead, iv: keys.iv, sequenceNumberKey: keys.sequenceNumberKey, sequenceNumberMaskFn: recordSequenceNumberMaskAES13}, nil
+}
+
+func newAESCCMRecordTrafficProtection13(hashFunc func() hash.Hash, trafficSecret []byte, keyLen int) (*recordTrafficProtection13, error) {
+	keys, err := deriveRecordTrafficKeys13(hashFunc, trafficSecret, keyLen)
+	if err != nil {
+		return nil, err
+	}
+
+	block, err := aes.NewCipher(keys.key)
+	if err != nil {
+		return nil, err
+	}
+
+	aead, err := ccm.NewCCM(block, tls13AESCCMTagLen, tls13AEADWriteIVLen)
 	if err != nil {
 		return nil, err
 	}
