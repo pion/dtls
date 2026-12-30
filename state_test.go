@@ -175,6 +175,7 @@ func TestResume(t *testing.T) {
 		{"DTLS13/AES128", protocol.Version1_3, cryptosuite.TLS_AES_128_GCM_SHA256},
 		{"DTLS13/AES256", protocol.Version1_3, cryptosuite.TLS_AES_256_GCM_SHA384},
 		{"DTLS13/ChaCha20", protocol.Version1_3, cryptosuite.TLS_CHACHA20_POLY1305_SHA256},
+		{"DTLS13/AES128CCM", protocol.Version1_3, cryptosuite.TLS_AES_128_CCM_SHA256},
 	} {
 		for mode, binary := range map[string]bool{"State": false, "Binary": true} {
 			t.Run(test.name+"/"+mode, func(t *testing.T) {

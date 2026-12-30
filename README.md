@@ -80,6 +80,7 @@ Pion DTLS supports DTLS 1.2 and DTLS 1.3. We welcome contributions and bug fixes
 * TLS_AES_128_GCM_SHA256 ([RFC 8446][rfc8446])
 * TLS_AES_256_GCM_SHA384 ([RFC 8446][rfc8446])
 * TLS_CHACHA20_POLY1305_SHA256 ([RFC 8446][rfc8446])
+* TLS_AES_128_CCM_SHA256 ([RFC 8446][rfc8446]; not enabled by default)
 
 ##### DTLS 1.2: ECDHE
 

@@ -31,6 +31,7 @@ const (
 	TLS_AES_128_GCM_SHA256                        ID = 0x1301 // nolint: revive,staticcheck
 	TLS_AES_256_GCM_SHA384                        ID = 0x1302 // nolint: revive,staticcheck
 	TLS_CHACHA20_POLY1305_SHA256                  ID = 0x1303 // nolint: revive,staticcheck
+	TLS_AES_128_CCM_SHA256                        ID = 0x1304 // nolint: revive,staticcheck
 )
 
 func (i ID) String() string {
@@ -39,6 +40,8 @@ func (i ID) String() string {
 		return "TLS_ECDHE_ECDSA_WITH_AES_128_CCM"
 	case TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8:
 		return "TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8"
+	case TLS_AES_128_CCM_SHA256:
+		return "TLS_AES_128_CCM_SHA256"
 	default:
 		return i.pskName()
 	}

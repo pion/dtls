@@ -182,6 +182,7 @@ type protectionAlgorithm13 uint8
 const (
 	protection13AESGCM protectionAlgorithm13 = iota + 1
 	protection13ChaCha20Poly1305
+	protection13AESCCM
 )
 
 type suite13 struct {
@@ -202,17 +203,20 @@ func newSuite13(
 // UsageLimits reports advisory AEAD recommendations for DTLS 1.3.
 // AES-GCM, DTLS 1.3 is limited to 23,726,566 successful encryptions and 2^36 authentication failures.
 // ChaCha20-Poly1305 is limited to MaxUint64 successful encryptions (record-number limit) and 2^36 authentication failures.
+// AES-CCM with a 16-byte tag is limited to 2^23 successful encryptions and 11,863,283 (2^23.5) authentication failures.
 //
 // DTLS 1.3 AEAD limits: https://www.rfc-editor.org/rfc/rfc9147.html#section-4.5.3
 // ChaCha20 limits adopted from DTLS 1.3: https://www.rfc-editor.org/rfc/rfc9147.html#section-4.5.3
 // Encryption bounds: https://www.rfc-editor.org/rfc/rfc8446.html#section-5.5
 func (s *suite13) UsageLimits() cryptosuite.UsageLimits {
-	maxSealed := uint64(23726566)
-	if s.algorithm == protection13ChaCha20Poly1305 {
-		maxSealed = math.MaxUint64
+	switch s.algorithm {
+	case protection13AESCCM:
+		return cryptosuite.UsageLimits{MaxSealedRecords: 1 << 23, MaxAuthenticationFailures: 11863283}
+	case protection13ChaCha20Poly1305:
+		return cryptosuite.UsageLimits{MaxSealedRecords: math.MaxUint64, MaxAuthenticationFailures: 1 << 36}
+	default:
+		return cryptosuite.UsageLimits{MaxSealedRecords: 23726566, MaxAuthenticationFailures: 1 << 36}
 	}
-
-	return cryptosuite.UsageLimits{MaxSealedRecords: maxSealed, MaxAuthenticationFailures: 1 << 36}
 }
 
 func (s *suite13) Capabilities() cryptosuite.Capabilities {
@@ -230,6 +234,8 @@ func (s *suite13) NewTrafficProtection(
 	switch s.algorithm {
 	case protection13AESGCM:
 		return newAESGCMRecordTrafficProtection13(s.hashFunc, trafficSecret.Bytes(), s.keyLen)
+	case protection13AESCCM:
+		return newAESCCMRecordTrafficProtection13(s.hashFunc, trafficSecret.Bytes(), s.keyLen)
 	case protection13ChaCha20Poly1305:
 		return newChaCha20Poly1305RecordTrafficProtection13(s.hashFunc, trafficSecret.Bytes())
 	default:
@@ -260,4 +266,5 @@ var builtinCipherSuites = map[cryptosuite.ID]cryptosuite.Suite{
 	cryptosuite.TLS_AES_128_GCM_SHA256:                        newSuite13(cryptosuite.TLS_AES_128_GCM_SHA256, sha256.New, protection13AESGCM, tls13AES128GCMKeyLen),
 	cryptosuite.TLS_AES_256_GCM_SHA384:                        newSuite13(cryptosuite.TLS_AES_256_GCM_SHA384, sha512.New384, protection13AESGCM, tls13AES256GCMKeyLen),
 	cryptosuite.TLS_CHACHA20_POLY1305_SHA256:                  newSuite13(cryptosuite.TLS_CHACHA20_POLY1305_SHA256, sha256.New, protection13ChaCha20Poly1305, 0),
+	cryptosuite.TLS_AES_128_CCM_SHA256:                        newSuite13(cryptosuite.TLS_AES_128_CCM_SHA256, sha256.New, protection13AESCCM, tls13AES128CCMKeyLen),
 }
