@@ -59,6 +59,7 @@ type FragmentBuffer struct {
 
 	currentMessageSequenceNumber uint16
 	sequenceExhausted            bool
+	minEpoch                     uint64
 
 	totalBufferSize    int
 	totalFragmentCount int
@@ -80,16 +81,35 @@ func (f *FragmentBuffer) AdvanceTo(messageSequence uint16) {
 		return
 	}
 
-	for cachedSequence, cachedFragments := range f.cache {
-		if cachedSequence >= messageSequence {
-			continue
+	for cachedSequence := range f.cache {
+		if cachedSequence < messageSequence {
+			f.discard(cachedSequence)
 		}
-		f.totalBufferSize -= cachedFragments.covered
-		f.totalFragmentCount -= len(cachedFragments.ranges)
-		delete(f.cache, cachedSequence)
 	}
 
 	f.currentMessageSequenceNumber = messageSequence
+}
+
+// AdvanceEpoch discards speculative fragments from earlier epochs and
+// accepts only retransmissions from those epochs going forward.
+func (f *FragmentBuffer) AdvanceEpoch(epoch uint64) {
+	f.minEpoch = max(f.minEpoch, epoch)
+	for sequence, message := range f.cache {
+		if message.epoch < f.minEpoch {
+			f.discard(sequence)
+		}
+	}
+}
+
+func (f *FragmentBuffer) discard(sequence uint16) {
+	message := f.cache[sequence]
+	f.totalBufferSize -= message.covered
+	f.totalFragmentCount -= len(message.ranges)
+	delete(f.cache, sequence)
+}
+
+func (f *FragmentBuffer) isRetransmit(sequence uint16) bool {
+	return f.sequenceExhausted || sequence < f.currentMessageSequenceNumber
 }
 
 // PushResult identifies retransmitted messages among the received fragments.
@@ -114,11 +134,14 @@ func (f *FragmentBuffer) Push(epoch uint64, content []byte) (PushResult, error) 
 	size, count := f.size(), f.totalFragmentCount
 	for _, candidate := range parsed {
 		sequence := candidate.header.MessageSequence
-		if f.sequenceExhausted || sequence < f.currentMessageSequenceNumber {
+		if f.isRetransmit(sequence) {
 			result.IsRetransmit = true
 			result.IsRetransmitStart = result.IsRetransmitStart || candidate.offset == 0
 
 			continue
+		}
+		if epoch < f.minEpoch {
+			return PushResult{}, dtlserrors.ErrInvalidEpoch
 		}
 
 		keep, err := candidate.prepare(f.cache[sequence], epoch)
@@ -305,9 +328,7 @@ func (f *FragmentBuffer) Pop() (content []byte, epoch uint64) {
 		content = append(content, frag.data...)
 	}
 
-	f.totalBufferSize -= frags.covered
-	f.totalFragmentCount -= len(frags.ranges)
-	delete(f.cache, f.currentMessageSequenceNumber)
+	f.discard(f.currentMessageSequenceNumber)
 	// Deliver the final sequence once, then treat all further input as old.
 	// Wrapping would let new content reuse an authenticated message sequence.
 	if f.currentMessageSequenceNumber == math.MaxUint16 {

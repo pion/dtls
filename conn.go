@@ -2867,15 +2867,21 @@ func (c *Conn) isClientHelloRetransmit(content []byte, number protocol.RecordNum
 }
 
 func (c *Conn) cacheReassembledHandshakes() error {
+	common := dtlsstate.CommonState(c.state)
 	for out, epoch := c.fragmentBuffer.Pop(); out != nil; out, epoch = c.fragmentBuffer.Pop() {
 		header := &handshake.Header{}
 		if err := header.Unmarshal(out); err != nil {
-			c.log.Debugf("%s: handshake parse failed: %s", srvCliStr(dtlsstate.CommonState(c.state).IsClient), err)
+			c.log.Debugf("%s: handshake parse failed: %s", srvCliStr(common.IsClient), err)
 
 			continue
 		}
-		if err := c.pushHandshake(out, epoch, header.MessageSequence, header.Type, !dtlsstate.CommonState(c.state).IsClient); err != nil {
+		if err := c.pushHandshake(out, epoch, header.MessageSequence, header.Type, !common.IsClient); err != nil {
 			return err
+		}
+		if common.LocalVersion == protocol.Version1_3 && header.Type == handshake.TypeFinished {
+			// Reassembly can run ahead of the state machine. Once Finished is
+			// in order, only application epochs may use the following sequences.
+			c.fragmentBuffer.AdvanceEpoch(dtlsflight13.EpochApplication)
 		}
 	}
 
@@ -2923,7 +2929,15 @@ func (c *Conn) validHandshakeFragmentEpoch(header handshake.Header, epoch uint64
 		handshake.TypeNewConnectionID, handshake.TypeRequestConnectionID:
 		return epoch >= dtlsflight13.EpochApplication
 	default:
-		return epoch == dtlsflight13.EpochHandshake
+		if epoch != dtlsflight13.EpochHandshake {
+			return false
+		}
+		if dtlsstate.CommonState(c.state).RemoteEpoch() >= dtlsflight13.EpochApplication {
+			// Retained handshake keys are for retransmissions of the final flight.
+			return int(header.MessageSequence) < dtlsstate.HandshakeRecvSequence(c.state)
+		}
+
+		return true
 	}
 }
 
@@ -3587,10 +3601,19 @@ func (c *Conn) classifyReadLoopError(err error) readLoopErrorAction {
 		return c.classifyReadAlert(receivedAlert)
 	}
 
-	switch {
-	case errors.Is(err, recordlayer.ErrInvalidPacketLength):
+	if errors.Is(err, dtlserrors.ErrHandshakeCacheOverflow) && dtlsstate.CommonState(c.state).LocalVersion == protocol.Version1_3 {
+		return readLoopCloseAndStop
+	}
+	if errors.Is(err, recordlayer.ErrInvalidPacketLength) {
 		// Decode error must be silently discarded [RFC6347 Section-4.1.2.7].
 		return readLoopContinue
+	}
+
+	return c.classifyTransportError(err)
+}
+
+func (c *Conn) classifyTransportError(err error) readLoopErrorAction {
+	switch {
 	case errors.Is(err, context.Canceled) && !c.isConnectionClosed():
 		return readLoopCloseAndStop
 	case errors.Is(err, context.DeadlineExceeded),
@@ -3955,13 +3978,9 @@ func (c *Conn) acceptEarlyApplicationData(epoch, size uint64) (bool, error) {
 
 func (c *Conn) pushHandshake(data []byte, epoch uint64, sequence uint16, typ handshake.Type, isClient bool) error {
 	common := dtlsstate.CommonState(c.state)
-	if common.LocalVersion != protocol.Version1_3 {
-		return c.handshakeCache.PushBounded12(data, epoch, sequence, typ, isClient)
-	}
-	if isClient == common.IsClient && epoch >= dtlsflight13.EpochApplication {
+	if common.LocalVersion == protocol.Version1_3 && isClient == common.IsClient && epoch >= dtlsflight13.EpochApplication {
 		return nil
 	}
-	c.handshakeCache.Push(data, epoch, sequence, typ, isClient)
 
-	return nil
+	return c.handshakeCache.PushBounded(data, epoch, sequence, typ, isClient)
 }

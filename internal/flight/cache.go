@@ -133,6 +133,7 @@ func (h *Cache) addClientHelloRetransmit(cached *HandshakeCacheItem, header hand
 	return false
 }
 
+// Push adds a test fixture without deduplicating it. Connections use PushBounded.
 func (h *Cache) Push(data []byte, epoch uint64, messageSequence uint16, typ handshake.Type, isClient bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -573,9 +574,10 @@ func (h *Cache) SessionHash(hf prf.HashFunc, epoch uint64, additional ...[]byte)
 	return hash.Sum(nil), nil
 }
 
-// PushBounded12 retains a DTLS 1.2 transcript within a fixed per-connection budget.
-// DTLS 1.3 has a separate post-handshake message lifecycle.
-func (h *Cache) PushBounded12(data []byte, epoch uint64, sequence uint16, typ handshake.Type, isClient bool) error {
+// PushBounded retains each message once within a fixed per-connection budget.
+// DTLS 1.2 freezes the transcript with Finish12. DTLS 1.3 releases consumed
+// messages with DiscardBefore so the budget applies only to retained messages.
+func (h *Cache) PushBounded(data []byte, epoch uint64, sequence uint16, typ handshake.Type, isClient bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.complete {
@@ -586,6 +588,7 @@ func (h *Cache) PushBounded12(data []byte, epoch uint64, sequence uint16, typ ha
 			return nil
 		}
 	}
+
 	const maxBytes = 8_000_000
 	const maxMessages = 1000
 	if len(h.cache) >= maxMessages || len(data) > maxBytes-h.size {

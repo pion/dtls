@@ -207,6 +207,23 @@ func TestHandshakeCachePullExact(t *testing.T) {
 	assert.Equal(t, []byte{3}, item.Data)
 }
 
+func TestHandshakeCachePushBounded(t *testing.T) {
+	cache := dtlsflight.NewCache()
+	for sequence := range uint16(1000) {
+		require.NoError(t, cache.PushBounded(nil, 2, sequence, handshake.TypeCertificate, false))
+	}
+	// Retransmissions cost no additional space, even when the cache is full.
+	require.NoError(t, cache.PushBounded(nil, 2, 0, handshake.TypeCertificate, false))
+	assert.ErrorIs(t, cache.PushBounded(nil, 2, 1000, handshake.TypeCertificate, false), dtlserrors.ErrHandshakeCacheOverflow)
+
+	// Released messages return their share of the budget.
+	cache.DiscardBefore(3, 0, false)
+	require.NoError(t, cache.PushBounded(make([]byte, 8_000_000), 3, 0, handshake.TypeNewSessionTicket, false))
+	assert.ErrorIs(t, cache.PushBounded([]byte{0}, 3, 1, handshake.TypeNewSessionTicket, false), dtlserrors.ErrHandshakeCacheOverflow)
+	cache.DiscardBefore(3, 1, false)
+	require.NoError(t, cache.PushBounded([]byte{0}, 3, 1, handshake.TypeNewSessionTicket, false))
+}
+
 func TestHandshakeCachePushCopiesData(t *testing.T) {
 	data := []byte{1, 2, 3}
 	cache := dtlsflight.NewCache()

@@ -2924,6 +2924,59 @@ func TestDTLS13HandshakeEpochValidation(t *testing.T) {
 	}
 }
 
+func TestDTLS13HandshakeEpochAfterFinished(t *testing.T) {
+	for _, isClient := range []bool{false, true} {
+		conn, _ := newTestConnWithReadProtection(t)
+		state, err := dtlsstate.As13(conn.state)
+		require.NoError(t, err)
+		state.IsClient, state.HandshakeRecvSequence = isClient, 2
+		conn.setRemoteEpoch(dtlsflight13.EpochApplication)
+
+		// A retransmitted final flight still needs an ACK.
+		finished := handshake.Header{Type: handshake.TypeFinished, MessageSequence: 1}
+		require.True(t, pushEpochTestHandshake(t, conn, finished, 2).retransmit)
+		require.Len(t, conn.takePendingACKs(), 1)
+
+		for _, length := range []uint32{1, 2} {
+			extra := handshake.Header{Type: handshake.TypeCertificate, MessageSequence: 2, Length: 2, FragmentLength: length}
+			assert.False(t, pushEpochTestHandshake(t, conn, extra, 2).containsHandshake)
+		}
+		assert.Empty(t, conn.takePendingACKs())
+		update := handshake.Header{Type: handshake.TypeKeyUpdate, MessageSequence: 2, Length: 1, FragmentLength: 1}
+		require.True(t, pushEpochTestHandshake(t, conn, update, 3).containsHandshake)
+		item, ok := conn.handshakeCache.PullExact(2, !isClient)
+		require.True(t, ok)
+		assert.Equal(t, handshake.TypeKeyUpdate, item.Typ)
+	}
+}
+
+func TestDTLS13FinishedReleasesPostHandshakeSequences(t *testing.T) {
+	conn, _ := newTestConnWithReadProtection(t)
+	// Both complete and partial messages can arrive ahead of Finished.
+	pushEpochTestHandshake(t, conn, handshake.Header{Type: handshake.TypeCertificate, MessageSequence: 1}, 2)
+	pushEpochTestHandshake(t, conn, handshake.Header{Type: handshake.TypeCertificate, MessageSequence: 2, Length: 2, FragmentLength: 1}, 2)
+	pushEpochTestHandshake(t, conn, handshake.Header{Type: handshake.TypeNewSessionTicket, MessageSequence: 3}, 3)
+	pushEpochTestHandshake(t, conn, handshake.Header{Type: handshake.TypeFinished}, 2)
+	_, cached := conn.handshakeCache.PullExact(1, false)
+	require.False(t, cached)
+
+	// Another record can follow Finished before the reader hands the flight to the FSM.
+	extra := handshake.Header{Type: handshake.TypeCertificate, MessageSequence: 1}
+	assert.False(t, pushEpochTestHandshake(t, conn, extra, 2).containsHandshake)
+	conn.setRemoteEpoch(dtlsflight13.EpochApplication)
+	for _, sequence := range []uint16{1, 2} {
+		ticket := handshake.Header{Type: handshake.TypeNewSessionTicket, MessageSequence: sequence}
+		require.True(t, pushEpochTestHandshake(t, conn, ticket, 3).containsHandshake)
+	}
+	// Keep the application-epoch message that arrived out of order.
+	for _, sequence := range []uint16{1, 2, 3} {
+		item, ok := conn.handshakeCache.PullExact(sequence, false)
+		require.True(t, ok)
+		assert.Equal(t, handshake.TypeNewSessionTicket, item.Typ)
+		assert.Equal(t, dtlsflight13.EpochApplication, item.Epoch)
+	}
+}
+
 func TestDTLS13FutureHelloDoesNotConsumeProtectedSequence(t *testing.T) {
 	for _, typ := range []handshake.Type{handshake.TypeClientHello, handshake.TypeServerHello} {
 		conn, _ := newTestConnWithReadProtection(t)
@@ -2985,10 +3038,14 @@ func TestVersionSelectionDiscardsSpeculativeDTLS13Handshake(t *testing.T) {
 
 				continue
 			}
-			for _, sequence := range []uint16{1, 2} {
-				pushEpochTestHandshake(t, conn, handshake.Header{Type: handshake.TypeFinished, MessageSequence: sequence}, 2)
-				item, cached := conn.handshakeCache.PullExact(sequence, !isClient)
+			for _, header := range []handshake.Header{
+				{Type: handshake.TypeCertificate, MessageSequence: 1},
+				{Type: handshake.TypeFinished, MessageSequence: 2},
+			} {
+				pushEpochTestHandshake(t, conn, header, 2)
+				item, cached := conn.handshakeCache.PullExact(header.MessageSequence, !isClient)
 				require.True(t, cached, "discard speculative messages and partial fragments")
+				assert.Equal(t, header.Type, item.Typ)
 				assert.Equal(t, uint64(2), item.Epoch)
 			}
 		}
