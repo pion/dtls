@@ -9,6 +9,7 @@ import (
 	"github.com/pion/dtls/v4/internal/net/udp"
 	dtlsnet "github.com/pion/dtls/v4/pkg/net"
 	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/dtls/v4/pkg/protocol/recordlayer"
 )
 
@@ -27,6 +28,9 @@ func packetListenerOptions(config *dtlsConfig) []udp.ListenerOption {
 			return h.ContentType() == protocol.ContentTypeHandshake
 		}),
 		udp.WithReceiveBufferSize(config.ReceiveBufferSize),
+		udp.WithDatagramClassifier(func(packet []byte) (bool, bool) {
+			return classifyDatagram(packet, config.ReceiveCIDLength)
+		}),
 	}
 	// A non-empty local receive CID must also be supported by listener routing.
 	if config.ReceiveCIDLength > 0 {
@@ -34,6 +38,36 @@ func packetListenerOptions(config *dtlsConfig) []udp.ListenerOption {
 	}
 
 	return opts
+}
+
+// classifyDatagram reports whether the first record of packet is an epoch-0
+// ClientHello (clientHello), and whether any record in packet is protected at
+// epoch 1 or later (protected). DTLS 1.3 unified records carry their epoch in
+// the low bits of the header, and a non-zero value means protected.
+func classifyDatagram(packet []byte, cidLength int) (clientHello, protected bool) {
+	pkts, _ := recordlayer.UnpackDatagram(packet, recordlayer.UnpackDatagramConfig{CIDLength: cidLength})
+	for i, raw := range pkts {
+		hdr, err := recordlayer.ParseRecord(raw, cidLength)
+		if err != nil {
+			continue
+		}
+		if hdr.IsUnified() {
+			protected = protected || hdr.EpochLow() != 0
+
+			continue
+		}
+		if hdr.Epoch() >= 1 {
+			protected = true
+
+			continue
+		}
+		if i == 0 && hdr.ContentType() == protocol.ContentTypeHandshake {
+			payload := hdr.Payload()
+			clientHello = len(payload) > 0 && payload[0] == byte(handshake.TypeClientHello)
+		}
+	}
+
+	return clientHello, protected
 }
 
 func newListenerWithConfig(parent dtlsnet.PacketListener, config *dtlsConfig) net.Listener {
